@@ -1,0 +1,35 @@
+[project]
+name = "postcode"
+version = "0.1.0"
+description = "Self-updating UK postcode geospatial & property feature pipeline for motor insurance pricing"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "click>=8.1.7",
+    "duckdb>=1.2.0",
+    "httpx>=0.28.0",
+    "networkx>=3.7",
+    "numpy>=2.5.5",
+    "osmium>=4.4.0",
+    "polars>=1.20.0",
+    "pyarrow>=18.0.0",
+    "pyproj>=3.8.0",
+    "pyyaml>=6.0.2",
+    "rich>=13.9.0",
+    "scipy>=1.18.1",
+    "shapely>=2.2.0",
+]
+
+[project.scripts]
+postcode = "postcode.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/postcode"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

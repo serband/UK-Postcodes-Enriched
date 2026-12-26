@@ -1,0 +1,40 @@
+# Pipeline configuration for UK Postcode Motor Pricing Dataset
+
+scope:
+  # Set to a postcode district (e.g. "SW1A"), area (e.g. "SW"), or null for full UK
+  postcode_prefix: null
+  # Include only live (non-terminated) postcodes
+  active_only: true
+  # Exclude pseudo/non-geographic postcodes (e.g., PO boxes with missing coordinates)
+  require_coordinates: true
+
+paths:
+  bronze: "data/bronze"
+  silver: "data/silver"
+  gold: "data/gold"
+
+spatial:
+  # British National Grid (metres)
+  crs: "EPSG:27700"
+  # Padding around postcode bounding box when clipping regional geospatial extracts (metres)
+  bbox_pad_m: 5000
+  # Standard concentric radii (metres) for neighbourhood & driving-environment features
+  buffers_m:
+    immediate: 100
+    street: 250
+    neighbourhood: 500
+    local_area: 1000
+    driving_zone: 3000
+
+osm:
+  # Geofabrik extract paths (without "-latest.osm.pbf").
+  # Full Great Britain extract for nationwide 1.8M postcode builds.
+  regions:
+    - "europe/great-britain"
+
+ppd:
+  # Rolling window of HM Land Registry Price Paid yearly CSVs to download
+  rolling_years: 5
+  # Minimum transactions at unit postcode before falling back to sector -> district
+  min_txns_credibility: 5
+
