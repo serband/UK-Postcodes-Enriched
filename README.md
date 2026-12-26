@@ -1,6 +1,6 @@
 # UK Postcode Motor Pricing Feature Pipeline
 
-Self-updating, reproducible UK postcode geospatial & property enrichment pipeline designed for motor insurance pricing (**Theft**, **TPPD / Collisions**, **TPBI / VRU**, and **Severity**).
+Self-updating, reproducible UK postcode geospatial & property enrichment pipeline designed for motor insurance pricing.
 
 ---
 
