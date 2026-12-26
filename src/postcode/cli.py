@@ -17,13 +17,16 @@ from postcode.config import PROJECT_ROOT, load_config
 from postcode.dictionary import generate_data_dictionary
 from postcode.manifest import Manifest
 from postcode.sources.aadf import run_aadf
+from postcode.sources.census import run_census
 from postcode.sources.epc import MissingEpcTokenError, run_epc
+from postcode.sources.flood import run_flood
 from postcode.sources.geo import run_geo
 from postcode.sources.onspd import run_onspd
 from postcode.sources.osm import run_osm
 from postcode.sources.overture import run_overture
 from postcode.sources.police import run_police
 from postcode.sources.ppd import run_ppd
+from postcode.sources.schools import run_schools
 from postcode.sources.stats19 import run_stats19
 from postcode.sources.terrain import run_terrain
 from postcode.validate import print_validation_report, validate_gold_table
@@ -41,6 +44,9 @@ SOURCE_RUNNERS = [
     ("stats19", run_stats19),
     ("police", run_police),
     ("aadf", run_aadf),
+    ("flood", run_flood),
+    ("census", run_census),
+    ("schools", run_schools),
 ]
 
 
@@ -53,7 +59,7 @@ def main() -> None:
 @click.argument(
     "source",
     default="all",
-    type=click.Choice(["all", "onspd", "geo", "osm", "ppd", "epc", "overture", "terrain", "stats19", "police", "aadf"]),
+    type=click.Choice(["all", "onspd", "geo", "osm", "ppd", "epc", "overture", "terrain", "stats19", "police", "aadf", "flood", "census", "schools"]),
 )
 @click.option("--force", is_flag=True, help="Force re-download even if manifest is up to date.")
 @click.option("--rebuild-only", is_flag=True, help="Rebuild Gold & Docs from existing Silver tables without network calls.")
@@ -151,7 +157,7 @@ def status() -> None:
 @click.option(
     "--layer",
     default="gold",
-    type=click.Choice(["onspd", "geo", "osm", "ppd", "epc", "overture", "terrain", "stats19", "police", "aadf", "gold"]),
+    type=click.Choice(["onspd", "geo", "osm", "ppd", "epc", "overture", "terrain", "stats19", "police", "aadf", "flood", "census", "schools", "gold"]),
     show_default=True,
 )
 @click.option("--limit", default=10, show_default=True, help="Number of sample rows to display.")

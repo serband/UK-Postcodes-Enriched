@@ -30,6 +30,9 @@ SILVER_FEATURE_TABLES = [
     "stats19",
     "police",
     "aadf",
+    "flood",
+    "census",
+    "schools",
 ]
 
 

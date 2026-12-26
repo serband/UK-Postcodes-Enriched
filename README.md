@@ -38,7 +38,7 @@ uv run postcode update all --csv
 
 ---
 
-## Included Data Sources (10 Sources · 210 Columns)
+## Included Data Sources (13 Sources · 249 Columns)
 
 | Source | Refresh Cadence | What It Provides |
 | :--- | :--- | :--- |
@@ -50,7 +50,10 @@ uv run postcode update all --csv
 | **DfT STATS19** | Annual (last 5 years) | Collision counts, KSI counts & severity rate, multi-vehicle, junction, darkness, wet/icy, pedestrian & cyclist casualties |
 | **data.police.uk** | Monthly (24-month rolling) | Vehicle crime & residential burglary counts (250m / 1km / 3km) + smoothed YoY trends |
 | **DfT AADF Traffic Counts** | Annual (ETag tracked) | Actual daily motor vehicle flow, HGV/lorry share, pedal cyclist & motorcycle flows (nearest + 1 km / 3 km corridors) |
-| **Domestic EPC Open Data** *(optional, free token)* | Quarterly (GOV.UK One Login) | House vs. flat / bungalow / maisonette, built form, interior floor area (`m²`), construction era, tenure, SAP score, `£/m²` |
+| **Domestic EPC Open Data (GB)** | Quarterly (E&W token/drop-in + Scotland auto-download) | House vs. flat / bungalow / maisonette, built form, interior floor area (`m²`), construction era, tenure, SAP score, `£/m²` (E&W) |
+| **Environment Agency Flood Risk (England)** | Periodic (auto-probed) | Long-term flood risk counts & band, groundwater risk, RoFRS river/sea counts & share, Flood Warning/Alert Areas, historic flood outlines (1946+) |
+| **ONS Census 2021 (E&W OA)** | Decennial (Nomis bulk ZIPs) | Population density, household count, cars/vans per household, WFH, commute mode & estimated commute distance |
+| **DfE GIAS Schools (England)** | Daily (auto-discovered) | Distance to nearest school/primary/secondary, phase, pupil headcount/capacity, counts & pupil sums within 500m / 1km |
 
 ### Optional: Enabling EPC Open Data (England & Wales)
 
@@ -77,7 +80,7 @@ uv run postcode update all --csv
 # Download & build optional EPC Open Data (requires EPC_API_TOKEN in .env)
 uv run postcode update epc
 
-# Refresh a single source
+# Refresh a single source (e.g. ppd, epc, flood, census, schools)
 uv run postcode update ppd --csv
 
 # Rebuild Gold + HTML Data Dictionary offline from cached Silver tables (no network calls)

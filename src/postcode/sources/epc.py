@@ -6,11 +6,13 @@ import csv
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import zipfile
 
 import duckdb
 import httpx
+import py7zr
 from rich.console import Console
 from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, TransferSpeedColumn
 
@@ -19,6 +21,7 @@ from postcode.manifest import Manifest
 
 EPC_INFO_URL = "https://api.get-energy-performance-data.communities.gov.uk/api/files/domestic/csv/info"
 EPC_DOWNLOAD_URL = "https://api.get-energy-performance-data.communities.gov.uk/api/files/domestic/csv"
+SCOTLAND_SEARCH_URL = "https://data.gov.scot/data"
 
 console = Console()
 
@@ -58,15 +61,20 @@ def _is_non_cert_filename(name: str) -> bool:
 
 
 def _find_local_epc_source(epc_dir: Path) -> Path | None:
-    """Return an existing local EPC ZIP or certificate CSV directory if present."""
+    """Return an existing local E&W EPC ZIP or certificate CSV directory if present."""
     search_dirs = [epc_dir, epc_dir.parent / "domestic-csv"]
     for d in search_dirs:
         if not d.exists():
             continue
-        zips = sorted(d.glob("*.zip"))
+        zips = sorted(p for p in d.glob("*.zip") if "scotland" not in p.name.lower())
         if zips:
             return zips[-1]
-        csvs = [p for p in d.rglob("*.csv") if not _is_non_cert_filename(p.name)]
+        csvs = [
+            p
+            for p in d.rglob("*.csv")
+            if not _is_non_cert_filename(p.name)
+            and "scotland_extracted" not in p.parts
+        ]
         if csvs:
             return d
     return None
@@ -75,7 +83,11 @@ def _find_local_epc_source(epc_dir: Path) -> Path | None:
 def _local_version_id(local: Path) -> str:
     if local.is_file():
         return f"local:{local.name}:{local.stat().st_size}"
-    csvs = sorted(p for p in local.rglob("*.csv") if not _is_non_cert_filename(p.name))
+    csvs = sorted(
+        p
+        for p in local.rglob("*.csv")
+        if not _is_non_cert_filename(p.name) and "scotland_extracted" not in p.parts
+    )
     total_size = sum(p.stat().st_size for p in csvs)
     return f"local:{local.name}:{len(csvs)}files:{total_size}"
 
@@ -239,20 +251,99 @@ def _stream_to_file(resp: httpx.Response, tmp_path: Path, label: str, total: int
             progress.update(task, advance=len(chunk))
 
 
+def download_scotland_epc(cfg: PipelineConfig, manifest: Manifest, force: bool = False) -> Path:
+    """Auto-discover and download the latest Scottish Domestic EPC Extended Historic .7z archive."""
+    cfg.ensure_dirs()
+    epc_dir = cfg.bronze_dir / "epc"
+    epc_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = epc_dir / "scotland_epc.7z"
+
+    with httpx.Client(timeout=httpx.Timeout(60.0, read=600.0), follow_redirects=True) as client:
+        r = client.get(SCOTLAND_SEARCH_URL, params={"q": "domestic energy performance certificates"})
+        r.raise_for_status()
+        ds_links = sorted(
+            set(
+                re.findall(
+                    r'href="(/dataset/domestic_energy_performance_certificates___extended_historic_dataset[^"]*)"',
+                    r.text,
+                )
+            )
+        )
+        if not ds_links:
+            ds_links = sorted(
+                set(
+                    re.findall(
+                        r'href="(/dataset/domestic_energy_performance_certificates___dataset_to_[^"]*)"',
+                        r.text,
+                    )
+                )
+            )
+        if not ds_links:
+            raise RuntimeError("Could not locate Scottish Domestic EPC dataset link on data.gov.scot.")
+
+        ds_slug = ds_links[-1]
+        ds_url = f"https://data.gov.scot{ds_slug}"
+        rd = client.get(ds_url)
+        rd.raise_for_status()
+        dl_links = sorted(
+            set(re.findall(r'href="(/dataset/[^"]+/resource/([0-9a-f-]{36})/download)"', rd.text))
+        )
+        if not dl_links:
+            raise RuntimeError(f"Could not locate resource download link on {ds_url}.")
+
+        dl_path, resource_uuid = dl_links[0]
+        dl_url = f"https://data.gov.scot{dl_path}"
+        version_id = f"scotland:{resource_uuid}"
+
+        if not force and manifest.is_up_to_date("epc_scotland", version_id, archive_path):
+            console.print(f"[green]Scottish EPC archive already up to date[/green] ({resource_uuid})")
+            return archive_path
+
+        console.print("[cyan]Downloading Scottish Domestic EPC Extended Historic archive (.7z)...[/cyan]")
+        tmp_path = archive_path.with_suffix(".7z.part")
+        try:
+            with client.stream("GET", dl_url) as resp:
+                resp.raise_for_status()
+                total = int(resp.headers.get("content-length", 0))
+                _stream_to_file(resp, tmp_path, archive_path.name, total)
+            tmp_path.replace(archive_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    manifest.record(
+        "epc_scotland",
+        version_id=version_id,
+        metadata={
+            "title": "Scottish Domestic EPC Extended Historic Dataset (data.gov.scot)",
+            "dataset_url": ds_url,
+            "download_url": dl_url,
+            "file": str(archive_path.relative_to(cfg.bronze_dir)),
+            "size_bytes": archive_path.stat().st_size,
+        },
+    )
+    console.print(f"[green]Saved Scottish EPC archive:[/green] {archive_path}")
+    return archive_path
+
+
 def _normalize_age_band_sql(col_expr: str) -> str:
-    """Map raw GOV.UK EPC CONSTRUCTION_AGE_BAND strings (and single-year values) into standardized era buckets."""
+    """Map E&W and Scottish EPC CONSTRUCTION_AGE_BAND strings (and single-year values) into era buckets."""
     c = f"LOWER(COALESCE({col_expr}, ''))"
     yr = f"TRY_CAST(TRIM({col_expr}) AS INTEGER)"
     return f"""
         CASE
-            WHEN {c} LIKE '%before 1900%' OR {yr} < 1900 THEN 'pre_1900'
-            WHEN {c} LIKE '%1900-1929%' OR {c} LIKE '%1900 - 1929%' OR {yr} BETWEEN 1900 AND 1929 THEN '1900_1929'
+            WHEN {c} LIKE '%before 1900%' OR {c} LIKE '%before 1919%' OR {yr} < 1900 THEN 'pre_1900'
+            WHEN {c} LIKE '%1900-1929%' OR {c} LIKE '%1900 - 1929%' OR {c} LIKE '%1919-1929%' OR {yr} BETWEEN 1900 AND 1929 THEN '1900_1929'
             WHEN {c} LIKE '%1930-1949%' OR {c} LIKE '%1930 - 1949%' OR {yr} BETWEEN 1930 AND 1949 THEN '1930_1949'
-            WHEN {c} LIKE '%1950-1966%' OR {c} LIKE '%1950 - 1966%' OR {yr} BETWEEN 1950 AND 1966 THEN '1950_1966'
-            WHEN {c} LIKE '%1967-1975%' OR {c} LIKE '%1976-1982%' OR {c} LIKE '%1967-1982%' OR {yr} BETWEEN 1967 AND 1982 THEN '1967_1982'
-            WHEN {c} LIKE '%1983-1990%' OR {c} LIKE '%1991-1995%' OR {c} LIKE '%1983-1995%' OR {yr} BETWEEN 1983 AND 1995 THEN '1983_1995'
-            WHEN {c} LIKE '%1996-2002%' OR {c} LIKE '%2003-2006%' OR {c} LIKE '%1996-2006%' OR {yr} BETWEEN 1996 AND 2006 THEN '1996_2006'
-            WHEN {c} LIKE '%2007%' OR {c} LIKE '%2012%' OR {c} LIKE '%202%' OR {c} LIKE '%onwards%' OR {yr} >= 2007 THEN '2007_plus'
+            WHEN {c} LIKE '%1950-1966%' OR {c} LIKE '%1950 - 1966%' OR {c} LIKE '%1950-1964%' OR {yr} BETWEEN 1950 AND 1966 THEN '1950_1966'
+            WHEN {c} LIKE '%1967-1975%' OR {c} LIKE '%1976-1982%' OR {c} LIKE '%1967-1982%'
+                 OR {c} LIKE '%1965-1975%' OR {c} LIKE '%1976-1983%' OR {yr} BETWEEN 1967 AND 1982 THEN '1967_1982'
+            WHEN {c} LIKE '%1983-1990%' OR {c} LIKE '%1991-1995%' OR {c} LIKE '%1983-1995%'
+                 OR {c} LIKE '%1984-1991%' OR {c} LIKE '%1992-1998%' OR {yr} BETWEEN 1983 AND 1995 THEN '1983_1995'
+            WHEN {c} LIKE '%1996-2002%' OR {c} LIKE '%2003-2006%' OR {c} LIKE '%1996-2006%'
+                 OR {c} LIKE '%1999-2002%' OR {c} LIKE '%2003-2007%' OR {yr} BETWEEN 1996 AND 2006 THEN '1996_2006'
+            WHEN {c} LIKE '%2007%' OR {c} LIKE '%2008%' OR {c} LIKE '%2012%' OR {c} LIKE '%202%'
+                 OR {c} LIKE '%onwards%' OR {yr} >= 2007 THEN '2007_plus'
             ELSE NULL
         END
     """
@@ -269,10 +360,32 @@ def _is_certificate_csv(csv_path: Path) -> bool:
     return "POSTCODE" in upper and "PROPERTY_TYPE" in upper
 
 
-def _collect_certificate_csvs(source_path: Path, cfg: PipelineConfig) -> list[Path]:
-    """Extract ZIP if needed and return all domestic certificate CSV paths."""
-    if source_path.is_file() and source_path.suffix.lower() == ".zip":
-        extract_dir = cfg.bronze_dir / "epc" / "extracted"
+def _collect_certificate_csvs(
+    source_path: Path,
+    cfg: PipelineConfig,
+    extract_subdir: str = "extracted",
+    exclude_scotland: bool = False,
+) -> list[Path]:
+    """Extract ZIP/.7z if needed and return all domestic certificate CSV paths."""
+    if source_path.is_file() and source_path.suffix.lower() == ".7z":
+        extract_dir = cfg.bronze_dir / "epc" / extract_subdir
+        marker = extract_dir / f".extracted_{source_path.name}_{source_path.stat().st_size}"
+        if not marker.exists():
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            console.print(f"[cyan]Extracting certificate CSVs from {source_path.name}...[/cyan]")
+            with py7zr.SevenZipFile(source_path, mode="r") as zf:
+                targets = [
+                    m
+                    for m in zf.getnames()
+                    if m.lower().endswith(".csv")
+                    and "recommendation" not in m.lower()
+                    and "schema" not in m.lower()
+                ]
+                zf.extract(path=extract_dir, targets=targets)
+            marker.write_text("ok\n", encoding="utf-8")
+        search_root = extract_dir
+    elif source_path.is_file() and source_path.suffix.lower() == ".zip":
+        extract_dir = cfg.bronze_dir / "epc" / extract_subdir
         marker = extract_dir / f".extracted_{source_path.name}_{source_path.stat().st_size}"
         if not marker.exists():
             extract_dir.mkdir(parents=True, exist_ok=True)
@@ -294,7 +407,12 @@ def _collect_certificate_csvs(source_path: Path, cfg: PipelineConfig) -> list[Pa
     else:
         search_root = source_path
 
-    candidates = sorted(p for p in search_root.rglob("*.csv") if not _is_non_cert_filename(p.name))
+    candidates = sorted(
+        p
+        for p in search_root.rglob("*.csv")
+        if not _is_non_cert_filename(p.name)
+        and (not exclude_scotland or "scotland_extracted" not in p.parts)
+    )
     return [p for p in candidates if _is_certificate_csv(p)]
 
 
@@ -311,24 +429,13 @@ def _pick(hmap: dict[str, str], candidates: list[str]) -> str | None:
     return None
 
 
-def build_epc_silver(cfg: PipelineConfig, source_path: Path, min_certs: int = 3) -> Path:
-    """Deduplicate domestic EPCs to latest per property and aggregate to postcode (with sector/district fallback)."""
-    onspd_path = cfg.silver_dir / "onspd.parquet"
-    if not onspd_path.exists():
-        raise FileNotFoundError(f"ONSPD spine not found at {onspd_path}. Run `postcode update onspd` first.")
-
-    csv_files = _collect_certificate_csvs(source_path, cfg)
-    if not csv_files:
-        raise RuntimeError(f"No domestic EPC certificate CSVs found under {source_path}.")
-
-    console.print(f"[cyan]Processing {len(csv_files)} EPC certificate CSV file(s) with DuckDB...[/cyan]")
-    hmap = _read_header_map(csv_files[0])
-
+def _build_epc_raw_select(csv_files: list[Path], hmap: dict[str, str], strict_mode: bool = True) -> str:
+    """Build a DuckDB SELECT projecting E&W or Scottish EPC CSVs onto canonical columns."""
     c_pc = _pick(hmap, ["POSTCODE"])
-    c_uprn = _pick(hmap, ["UPRN"])
+    c_uprn = _pick(hmap, ["UPRN", "OSG_REFERENCE_NUMBER"])
     c_bref = _pick(hmap, ["BUILDING_REFERENCE_NUMBER"])
     c_addr = _pick(hmap, ["ADDRESS1", "ADDRESS"])
-    c_lmk = _pick(hmap, ["LMK_KEY", "CERTIFICATE_NUMBER"])
+    c_lmk = _pick(hmap, ["LMK_KEY", "CERTIFICATE_NUMBER", "REPORT_REFERENCE_NUMBER"])
     c_date = _pick(hmap, ["LODGEMENT_DATE", "LODGEMENT_DATETIME", "INSPECTION_DATE"])
     c_ptype = _pick(hmap, ["PROPERTY_TYPE"])
     c_bform = _pick(hmap, ["BUILT_FORM"])
@@ -359,9 +466,55 @@ def build_epc_silver(cfg: PipelineConfig, source_path: Path, min_certs: int = 3)
         dedup_parts.append(col_str(c_lmk))
     dedup_key = f"COALESCE({', '.join(dedup_parts)})" if dedup_parts else f"{norm_pc} || '|' || ROW_NUMBER() OVER ()"
     order_expr = f"COALESCE({col_str(c_date)}, '')" if c_date else "''"
-
     age_sql = _normalize_age_band_sql(col_str(c_age))
     file_list_sql = ", ".join(f"'{p.as_posix()}'" for p in csv_files)
+    strict_opt = "true" if strict_mode else "false"
+
+    return f"""
+        SELECT
+            {norm_pc} AS postcode,
+            SPLIT_PART({norm_pc}, ' ', 1) AS postcode_district,
+            SPLIT_PART({norm_pc}, ' ', 1) || ' ' || LEFT(SPLIT_PART({norm_pc}, ' ', 2), 1) AS postcode_sector,
+            {dedup_key} AS prop_key,
+            {order_expr} AS lodgement_dt,
+            LOWER(TRIM(COALESCE({col_str(c_ptype)}, ''))) AS ptype,
+            LOWER(TRIM(COALESCE({col_str(c_bform)}, ''))) AS bform,
+            {col_dbl(c_area)} AS floor_area,
+            {col_dbl(c_rooms)} AS rooms,
+            {age_sql} AS age_band,
+            LOWER(TRIM(COALESCE({col_str(c_tenure)}, ''))) AS tenure,
+            {col_dbl(c_sap)} AS sap
+        FROM read_csv_auto([{file_list_sql}], all_varchar=true, header=true, union_by_name=true, ignore_errors=true, strict_mode={strict_opt})
+        WHERE {norm_pc} IS NOT NULL
+          AND SPLIT_PART({norm_pc}, ' ', 1) IN (SELECT postcode_district FROM districts)
+    """
+
+
+def build_epc_silver(
+    cfg: PipelineConfig,
+    source_path: Path,
+    scot_source_path: Path | None = None,
+    min_certs: int = 3,
+) -> Path:
+    """Deduplicate E&W (+ optional Scottish) domestic EPCs and aggregate to postcode (sector/district fallback)."""
+    onspd_path = cfg.silver_dir / "onspd.parquet"
+    if not onspd_path.exists():
+        raise FileNotFoundError(f"ONSPD spine not found at {onspd_path}. Run `postcode update onspd` first.")
+
+    ew_csvs = _collect_certificate_csvs(source_path, cfg, extract_subdir="extracted", exclude_scotland=True)
+    if not ew_csvs:
+        raise RuntimeError(f"No domestic EPC certificate CSVs found under {source_path}.")
+
+    raw_selects = [_build_epc_raw_select(ew_csvs, _read_header_map(ew_csvs[-1]), strict_mode=True)]
+    console.print(f"[cyan]Processing {len(ew_csvs)} E&W EPC certificate CSV file(s) with DuckDB...[/cyan]")
+
+    if scot_source_path is not None:
+        scot_csvs = _collect_certificate_csvs(scot_source_path, cfg, extract_subdir="scotland_extracted")
+        if scot_csvs:
+            console.print(f"[cyan]Merging {len(scot_csvs)} Scottish EPC certificate CSV file(s)...[/cyan]")
+            raw_selects.append(_build_epc_raw_select(scot_csvs, _read_header_map(scot_csvs[-1]), strict_mode=False))
+
+    raw_union_sql = "\nUNION ALL\n".join(raw_selects)
 
     ppd_path = cfg.silver_dir / "ppd.parquet"
     if ppd_path.exists():
@@ -404,22 +557,7 @@ def build_epc_silver(cfg: PipelineConfig, source_path: Path, min_certs: int = 3)
             SELECT DISTINCT postcode_district FROM spine
         ),
         raw AS (
-            SELECT
-                {norm_pc} AS postcode,
-                SPLIT_PART({norm_pc}, ' ', 1) AS postcode_district,
-                SPLIT_PART({norm_pc}, ' ', 1) || ' ' || LEFT(SPLIT_PART({norm_pc}, ' ', 2), 1) AS postcode_sector,
-                {dedup_key} AS prop_key,
-                {order_expr} AS lodgement_dt,
-                LOWER(COALESCE({col_str(c_ptype)}, '')) AS ptype,
-                LOWER(COALESCE({col_str(c_bform)}, '')) AS bform,
-                {col_dbl(c_area)} AS floor_area,
-                {col_dbl(c_rooms)} AS rooms,
-                {age_sql} AS age_band,
-                LOWER(COALESCE({col_str(c_tenure)}, '')) AS tenure,
-                {col_dbl(c_sap)} AS sap
-            FROM read_csv_auto([{file_list_sql}], all_varchar=true, header=true, union_by_name=true, ignore_errors=true)
-            WHERE {norm_pc} IS NOT NULL
-              AND SPLIT_PART({norm_pc}, ' ', 1) IN (SELECT postcode_district FROM districts)
+            {raw_union_sql}
         ),
         dedup AS (
             SELECT *
@@ -498,5 +636,6 @@ def build_epc_silver(cfg: PipelineConfig, source_path: Path, min_certs: int = 3)
 
 
 def run_epc(cfg: PipelineConfig, manifest: Manifest, force: bool = False) -> Path:
-    source_path = download_epc(cfg, manifest, force=force)
-    return build_epc_silver(cfg, source_path)
+    ew_source_path = download_epc(cfg, manifest, force=force)
+    scot_source_path = download_scotland_epc(cfg, manifest, force=force)
+    return build_epc_silver(cfg, ew_source_path, scot_source_path=scot_source_path)
