@@ -131,8 +131,12 @@ def _read_header(csv_path: Path) -> list[str]:
         return next(csv.reader(f))
 
 
-def _clamp01_sql(expr: str) -> str:
-    return f"LEAST(1.0, GREATEST(0.0, {expr}))"
+def _ratio_clamp01_sql(num_expr: str, denom_expr: str) -> str:
+    return (
+        f"CASE WHEN ({denom_expr}) > 0 "
+        f"THEN LEAST(1.0, GREATEST(0.0, ({num_expr}) / ({denom_expr}))) "
+        f"ELSE NULL END"
+    )
 
 
 def _sql_ident(name: str) -> str:
@@ -245,16 +249,16 @@ def build_census_silver(cfg: PipelineConfig, extracted_files: dict[str, Path]) -
             ROUND(CASE WHEN isnan(t006.pop_dens) THEN NULL ELSE t006.pop_dens END, 1) AS census_pop_density_per_km2,
             CAST(t045.tot_hh AS INTEGER) AS census_households_oa,
             ROUND((1.0 * t045.c1 + 2.0 * t045.c2 + 3.2 * t045.c3) / NULLIF(t045.tot_hh, 0.0), 3) AS census_cars_per_household,
-            ROUND({_clamp01_sql('t045.c0 / NULLIF(t045.tot_hh, 0.0)')}, 4) AS census_pct_hh_no_car,
-            ROUND({_clamp01_sql('t045.c1 / NULLIF(t045.tot_hh, 0.0)')}, 4) AS census_pct_hh_1_car,
-            ROUND({_clamp01_sql('(t045.c2 + t045.c3) / NULLIF(t045.tot_hh, 0.0)')}, 4) AS census_pct_hh_2plus_cars,
-            ROUND({_clamp01_sql('t045.c3 / NULLIF(t045.tot_hh, 0.0)')}, 4) AS census_pct_hh_3plus_cars,
-            ROUND({_clamp01_sql('t061.wfh / NULLIF(t061.tot_emp, 0.0)')}, 4) AS census_pct_wfh,
-            ROUND({_clamp01_sql('t061.car / NULLIF(t061.tot_emp, 0.0)')}, 4) AS census_pct_commute_car,
-            ROUND({_clamp01_sql('t061.transit / NULLIF(t061.tot_emp, 0.0)')}, 4) AS census_pct_commute_public_transit,
-            ROUND({_clamp01_sql('t061.active / NULLIF(t061.tot_emp, 0.0)')}, 4) AS census_pct_commute_active,
-            ROUND({_clamp01_sql('(t058.b1 + t058.b2) / NULLIF(t058.tot_emp, 0.0)')}, 4) AS census_pct_commute_under_5km,
-            ROUND({_clamp01_sql('(t058.b5 + t058.b6 + t058.b7 + t058.b8) / NULLIF(t058.tot_emp, 0.0)')}, 4) AS census_pct_commute_20km_plus,
+            ROUND({_ratio_clamp01_sql('t045.c0', 't045.tot_hh')}, 4) AS census_pct_hh_no_car,
+            ROUND({_ratio_clamp01_sql('t045.c1', 't045.tot_hh')}, 4) AS census_pct_hh_1_car,
+            ROUND({_ratio_clamp01_sql('(t045.c2 + t045.c3)', 't045.tot_hh')}, 4) AS census_pct_hh_2plus_cars,
+            ROUND({_ratio_clamp01_sql('t045.c3', 't045.tot_hh')}, 4) AS census_pct_hh_3plus_cars,
+            ROUND({_ratio_clamp01_sql('t061.wfh', 't061.tot_emp')}, 4) AS census_pct_wfh,
+            ROUND({_ratio_clamp01_sql('t061.car', 't061.tot_emp')}, 4) AS census_pct_commute_car,
+            ROUND({_ratio_clamp01_sql('t061.transit', 't061.tot_emp')}, 4) AS census_pct_commute_public_transit,
+            ROUND({_ratio_clamp01_sql('t061.active', 't061.tot_emp')}, 4) AS census_pct_commute_active,
+            ROUND({_ratio_clamp01_sql('(t058.b1 + t058.b2)', 't058.tot_emp')}, 4) AS census_pct_commute_under_5km,
+            ROUND({_ratio_clamp01_sql('(t058.b5 + t058.b6 + t058.b7 + t058.b8)', 't058.tot_emp')}, 4) AS census_pct_commute_20km_plus,
             ROUND(
                 (1.0 * t058.b1 + 3.5 * t058.b2 + 7.5 * t058.b3 + 15.0 * t058.b4
                  + 25.0 * t058.b5 + 35.0 * t058.b6 + 50.0 * t058.b7 + 75.0 * t058.b8)

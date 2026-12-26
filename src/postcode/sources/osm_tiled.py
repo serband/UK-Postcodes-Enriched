@@ -587,7 +587,14 @@ def build_osm_silver_tiled(cfg: PipelineConfig, manifest: Manifest, pbf_paths: l
     onspd_path = cfg.silver_dir / "onspd.parquet"
     parsed_dir = ensure_parsed_osm_cache(cfg, manifest, pbf_paths, force=force)
 
-    spine = pl.read_parquet(onspd_path, columns=["easting", "northing"])
+    spine_cols = pl.read_parquet_schema(onspd_path).names()
+    has_country = "country_code" in spine_cols
+    load_cols = ["easting", "northing"] + (["country_code"] if has_country else [])
+    spine = pl.read_parquet(onspd_path, columns=load_cols)
+    covers_ni = any(("ireland" in r.lower() or "british-isles" in r.lower()) for r in cfg.osm_regions)
+    if has_country and not covers_ni:
+        spine = spine.filter(pl.col("country_code") != "N92000002")
+
     silver_tile_dir = cfg.silver_dir / "osm_tiles"
     silver_tile_dir.mkdir(parents=True, exist_ok=True)
 
@@ -615,18 +622,23 @@ def build_osm_silver_tiled(cfg: PipelineConfig, manifest: Manifest, pbf_paths: l
                         f"{n_pc:,} postcodes, {n_rd:,} roads[/dim]"
                     )
 
-    # Merge all tiles into final Silver Parquet
+    # Merge all tiles and LEFT JOIN onto full ONSPD spine so uncovered NI rows are cleanly NULL
     silver_path = cfg.silver_dir / "osm.parquet"
     glob_sql = (silver_tile_dir / "tile_*.parquet").as_posix()
+    ni_filter = "AND s.country_code != 'N92000002'" if (has_country and not covers_ni) else ""
     con = duckdb.connect()
     try:
         con.execute(
             f"""
             COPY (
-                SELECT * FROM read_parquet('{glob_sql}')
-                WHERE postcode IN (SELECT postcode FROM read_parquet('{onspd_path.as_posix()}'))
-                QUALIFY ROW_NUMBER() OVER (PARTITION BY postcode ORDER BY postcode) = 1
-                ORDER BY postcode
+                WITH tiles AS (
+                    SELECT * FROM read_parquet('{glob_sql}')
+                    QUALIFY ROW_NUMBER() OVER (PARTITION BY postcode ORDER BY postcode) = 1
+                )
+                SELECT s.postcode, t.* EXCLUDE (postcode)
+                FROM read_parquet('{onspd_path.as_posix()}') s
+                LEFT JOIN tiles t ON s.postcode = t.postcode {ni_filter}
+                ORDER BY s.postcode
             ) TO '{silver_path.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD);
             """
         )

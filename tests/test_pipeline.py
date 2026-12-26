@@ -16,8 +16,10 @@ from postcode.sources.census import build_census_silver
 from postcode.sources.epc import build_epc_silver, download_epc
 from postcode.sources.flood import build_flood_silver
 from postcode.sources.geo import _polar_from_point
-from postcode.sources.onspd import _extract_area_code, _pick_col
+from postcode.sources.onspd import _extract_area_code, _pick_col, build_onspd_silver
 from postcode.sources.osm import _parse_maxspeed_mph
+from postcode.sources.police import build_police_silver
+from postcode.sources.ppd import build_ppd_silver
 from postcode.sources.schools import build_schools_silver
 from postcode.sources.terrain import _bng_to_10km_tile, _parse_asc_grid
 from postcode.validate import validate_gold_table
@@ -274,9 +276,9 @@ def test_epc_local_dropin_takes_precedence_over_token(tmp_path: Path, monkeypatc
     assert entry["version_id"].startswith("local:all-domestic-certificates.zip:")
 
 
-def _make_test_cfg(tmp_path: Path) -> PipelineConfig:
+def _make_test_cfg(tmp_path: Path, postcode_prefix: str | None = "SW1A") -> PipelineConfig:
     cfg = PipelineConfig(
-        postcode_prefix="SW1A",
+        postcode_prefix=postcode_prefix,
         active_only=True,
         require_coordinates=True,
         bronze_dir=tmp_path / "bronze",
@@ -352,6 +354,9 @@ def test_census_silver_builder(tmp_path: Path) -> None:
     scot = df.filter(pl.col("postcode") == "EH1 1AA").to_dicts()[0]
     assert scot["census_households_oa"] is None
     assert scot["census_pop_density_per_km2"] is None
+    assert scot["census_pct_hh_no_car"] is None
+    assert scot["census_pct_wfh"] is None
+    assert scot["census_pct_commute_car"] is None
 
 
 def test_schools_silver_builder(tmp_path: Path) -> None:
@@ -547,6 +552,122 @@ def test_epc_ew_plus_scotland_merge(tmp_path: Path) -> None:
     assert scot["epc_floor_area_median_sqm"] == pytest.approx(68.0)
     assert scot["epc_modal_age_band"] == "pre_1900"
     assert scot["epc_sap_score_median"] == pytest.approx(74.0)
+
+
+def test_onspd_ni_bng_and_imd_normalization(tmp_path: Path) -> None:
+    import zipfile
+
+    cfg = _make_test_cfg(tmp_path, postcode_prefix=None)
+    zip_path = cfg.bronze_dir / "onspd" / "test_onspd.zip"
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+
+    csv_text = (
+        "pcds,dointr,doterm,usrtypind,east1m,north1m,gridind,lat,long,ctry26cd,rgn26cd,lad26cd,oa21cd,lsoa21cd,msoa21cd,ruc21ind,oac21ind,imd25ind,pfa23cd\n"
+        "SW1A 1AA,198001,,0,529090,179645,1,51.50101,-0.141563,E92000001,E12000007,E09000033,E00000001,E01000001,E02000001,UN1,1a1,1,E23000001\n"
+        "SW1A 2AA,198001,,0,530047,179948,1,51.50354,-0.127695,E92000001,E12000007,E09000033,E00000002,E01000002,E02000001,UN1,1a1,101,E23000001\n"
+        "CF10 1AA,198001,,0,318200,176500,1,51.4816,-3.1791,W92000004,W99999999,W06000015,W00000001,W01000001,W02000001,UN1,1a1,51,W15000003\n"
+        "EH1 1AA,198001,,0,325800,673500,1,55.9486,-3.1889,S92000003,S99999999,S12000036,S00000001,S01000001,S02000001,UN1,1a1,0,S23000009\n"
+        "BT1 1AA,198001,,0,334316,374675,1,54.602438,-5.93012,N92000002,N99999999,N09000003,N00000001,N01000001,N02000001,,1a1,0,N23000001\n"
+    )
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("Data/ONSPD_TEST_UK.csv", csv_text)
+
+    out_path = build_onspd_silver(cfg, zip_path)
+    df = pl.read_parquet(out_path)
+    assert df.height == 5
+
+    bt = df.filter(pl.col("postcode") == "BT1 1AA").to_dicts()[0]
+    assert bt["easting"] < 200_000.0  # Projected to BNG (NOT Wirral 334316)
+    assert bt["northing"] > 500_000.0  # Belfast BNG N ~530k (NOT Wirral 374675)
+    assert bt["imd_rank"] is None
+    assert bt["imd_pct_rank"] is None
+
+    eh = df.filter(pl.col("postcode") == "EH1 1AA").to_dicts()[0]
+    assert eh["imd_rank"] is None
+    assert eh["imd_pct_rank"] is None
+
+    s1 = df.filter(pl.col("postcode") == "SW1A 1AA").to_dicts()[0]
+    s2 = df.filter(pl.col("postcode") == "SW1A 2AA").to_dicts()[0]
+    assert s1["imd_pct_rank"] == pytest.approx(0.0)
+    assert s2["imd_pct_rank"] == pytest.approx(1.0)
+
+
+def test_police_masks_scotland_keeps_ni(tmp_path: Path) -> None:
+    cfg = _make_test_cfg(tmp_path)
+    pl.DataFrame(
+        {
+            "postcode": ["SW1A 1AA", "EH1 1AA", "BT1 1AA"],
+            "country_code": ["E92000001", "S92000003", "N92000002"],
+            "easting": [529090.0, 325800.0, 146000.0],
+            "northing": [179645.0, 673500.0, 530000.0],
+        }
+    ).write_parquet(cfg.silver_dir / "onspd.parquet")
+
+    months = [f"2026-{m:02d}" for m in range(12, 0, -1)] + [f"2025-{m:02d}" for m in range(12, 0, -1)]
+    bronze = cfg.bronze_dir / "police" / "police_uk.parquet"
+    bronze.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "category": ["vehicle-crime", "burglary"],
+            "month": [months[0], months[0]],
+            "lat": [51.50101, 54.602438],
+            "lon": [-0.141563, -5.93012],
+        }
+    ).write_parquet(bronze)
+
+    out_path = build_police_silver(cfg, bronze, months)
+    df = pl.read_parquet(out_path)
+    eng = df.filter(pl.col("postcode") == "SW1A 1AA").to_dicts()[0]
+    scot = df.filter(pl.col("postcode") == "EH1 1AA").to_dicts()[0]
+    ni = df.filter(pl.col("postcode") == "BT1 1AA").to_dicts()[0]
+
+    assert eng["crime_vehicle_1000m_12m"] == 1
+    assert scot["crime_vehicle_1000m_12m"] is None
+    assert scot["crime_dist_nearest_vehicle_m"] is None
+    assert scot["crime_vehicle_yoy_ratio_1000m"] is None
+    assert ni["crime_burglary_3000m_12m"] == 1
+
+
+def test_ppd_masks_non_ew(tmp_path: Path) -> None:
+    cfg = _make_test_cfg(tmp_path, postcode_prefix=None)
+    pl.DataFrame(
+        {
+            "postcode": ["SW1A 1AA", "CF10 1AA", "EH1 1AA", "BT1 1AA"],
+            "postcode_sector": ["SW1A 1", "CF10 1", "EH1 1", "BT1 1"],
+            "postcode_district": ["SW1A", "CF10", "EH1", "BT1"],
+            "country_code": ["E92000001", "W92000004", "S92000003", "N92000002"],
+            "easting": [529090.0, 318200.0, 325800.0, 146000.0],
+            "northing": [179645.0, 176500.0, 673500.0, 530000.0],
+            "imd_rank": [25000, 1000, None, None],
+        }
+    ).write_parquet(cfg.silver_dir / "onspd.parquet")
+
+    ppd_csv = cfg.bronze_dir / "ppd" / "pp-2026.csv"
+    ppd_csv.parent.mkdir(parents=True, exist_ok=True)
+    # 16 columns (0-indexed: price=01, date=02, postcode=03, prop_type=04, old_new=05, duration=06, cat=14)
+    ppd_csv.write_text(
+        '"id1","500000","2026-01-01 00:00","SW1A 1AA","D","N","F","","","","","","","","A","A"\n'
+        '"id2","250000","2026-01-02 00:00","CF10 1AA","S","N","F","","","","","","","","A","A"\n',
+        encoding="utf-8",
+    )
+
+    out_path = build_ppd_silver(cfg, [ppd_csv])
+    df = pl.read_parquet(out_path)
+    eng = df.filter(pl.col("postcode") == "SW1A 1AA").to_dicts()[0]
+    wal = df.filter(pl.col("postcode") == "CF10 1AA").to_dicts()[0]
+    scot = df.filter(pl.col("postcode") == "EH1 1AA").to_dicts()[0]
+    ni = df.filter(pl.col("postcode") == "BT1 1AA").to_dicts()[0]
+
+    assert eng["ppd_median_price"] == pytest.approx(500000.0)
+    assert eng["imd_min_rank_3km"] == pytest.approx(25000.0)
+    assert wal["ppd_median_price"] == pytest.approx(250000.0)
+    assert wal["imd_min_rank_3km"] == pytest.approx(1000.0)
+    assert scot["ppd_txns_5y"] is None
+    assert scot["ppd_fallback_level"] is None
+    assert scot["ppd_median_price"] is None
+    assert scot["imd_min_rank_3km"] is None
+    assert ni["ppd_txns_5y"] is None
+    assert ni["imd_contrast_vs_3km"] is None
 
 
 

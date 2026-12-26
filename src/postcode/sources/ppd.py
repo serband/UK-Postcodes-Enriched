@@ -109,13 +109,23 @@ def _load_context_postcodes(
     """
     onspd_silver = cfg.silver_dir / "onspd.parquet"
     if not cfg.postcode_prefix:
-        return pl.read_parquet(onspd_silver, columns=["postcode", "easting", "northing", "imd_rank"])
+        s_cols = pl.read_parquet_schema(onspd_silver).names()
+        load = ["postcode", "easting", "northing", "imd_rank"] + (["country_code"] if "country_code" in s_cols else [])
+        ctx = pl.read_parquet(onspd_silver, columns=load)
+        if "country_code" not in ctx.columns:
+            ctx = ctx.with_columns(pl.lit("E92000001").alias("country_code"))
+        return ctx
 
     # Look for the cached ONSPD ZIP to extract the full UK CSV (or reuse if already extracted)
     onspd_bronze = cfg.bronze_dir / "onspd"
     zips = sorted(onspd_bronze.glob("*.zip"))
     if not zips:
-        return pl.read_parquet(onspd_silver, columns=["postcode", "easting", "northing", "imd_rank"])
+        s_cols = pl.read_parquet_schema(onspd_silver).names()
+        load = ["postcode", "easting", "northing", "imd_rank"] + (["country_code"] if "country_code" in s_cols else [])
+        ctx = pl.read_parquet(onspd_silver, columns=load)
+        if "country_code" not in ctx.columns:
+            ctx = ctx.with_columns(pl.lit("E92000001").alias("country_code"))
+        return ctx
 
     # Check if we already extracted the area CSVs covering our bbox; using the main CSV is fast in DuckDB
     # To stay fast during pilot runs, extract only the area multi_csvs whose prefix is in CR/RH/TN/SM/KT/SE/BR
@@ -151,10 +161,14 @@ def _load_context_postcodes(
     c_e = pick(["east1m", "oseast1m"])
     c_n = pick(["north1m", "osnrth1m"])
     c_imd = pick(["imd25ind", "imd20ind", "imd"], regex=r"imd\d{2}ind")
+    c_ctry = pick(["ctry"], regex=r"ctry\d{2}cd")
     if not (c_pcd and c_e and c_n):
-        return pl.read_parquet(onspd_silver, columns=["postcode", "easting", "northing", "imd_rank"])
+        return pl.read_parquet(onspd_silver, columns=["postcode", "easting", "northing", "imd_rank"]).with_columns(
+            pl.lit("E92000001").alias("country_code")
+        )
 
-    imd_expr = f'TRY_CAST(NULLIF(TRIM("{c_imd}"), \'\') AS INTEGER)' if c_imd else "NULL::INTEGER"
+    imd_expr = f"CASE WHEN TRY_CAST(NULLIF(TRIM(\"{c_imd}\"), '') AS INTEGER) > 0 THEN TRY_CAST(NULLIF(TRIM(\"{c_imd}\"), '') AS INTEGER) ELSE NULL END" if c_imd else "NULL::INTEGER"
+    ctry_expr = f"NULLIF(TRIM(\"{c_ctry}\"), '')" if c_ctry else "'E92000001'::VARCHAR"
     term_clause = f'AND NULLIF(TRIM("{c_term}"), \'\') IS NULL' if c_term else ""
 
     con = duckdb.connect()
@@ -166,7 +180,8 @@ def _load_context_postcodes(
                     UPPER(REGEXP_REPLACE(TRIM("{c_pcd}"), '\\s+', ' ')) AS postcode,
                     TRY_CAST("{c_e}" AS DOUBLE) AS easting,
                     TRY_CAST("{c_n}" AS DOUBLE) AS northing,
-                    {imd_expr} AS imd_rank
+                    {imd_expr} AS imd_rank,
+                    {ctry_expr} AS country_code
                 FROM read_csv_auto('{extracted_path.as_posix()}', all_varchar=true, header=true)
                 WHERE TRY_CAST("{c_e}" AS DOUBLE) BETWEEN {min_e} AND {max_e}
                   AND TRY_CAST("{c_n}" AS DOUBLE) BETWEEN {min_n} AND {max_n}
@@ -185,10 +200,15 @@ def build_ppd_silver(cfg: PipelineConfig, csv_paths: list[Path]) -> Path:
     if not onspd_path.exists():
         raise FileNotFoundError(f"ONSPD spine not found at {onspd_path}. Run `postcode update onspd` first.")
 
-    spine = pl.read_parquet(
-        onspd_path,
-        columns=["postcode", "postcode_sector", "postcode_district", "easting", "northing", "imd_rank"],
-    )
+    schema_cols = pl.read_parquet_schema(onspd_path).names()
+    has_country = "country_code" in schema_cols
+    load_cols = ["postcode", "postcode_sector", "postcode_district", "easting", "northing", "imd_rank"]
+    if has_country:
+        load_cols.append("country_code")
+    spine = pl.read_parquet(onspd_path, columns=load_cols).sort("postcode")
+    if not has_country:
+        spine = spine.with_columns(pl.lit("E92000001").alias("country_code"))
+
     eastings = spine["easting"].to_numpy()
     northings = spine["northing"].to_numpy()
     radius_m = float(cfg.buffers_m.get("driving_zone", 3000))
@@ -196,8 +216,11 @@ def build_ppd_silver(cfg: PipelineConfig, csv_paths: list[Path]) -> Path:
     min_e, max_e = float(eastings.min()) - radius_m - 500.0, float(eastings.max()) + radius_m + 500.0
     min_n, max_n = float(northings.min()) - radius_m - 500.0, float(northings.max()) + radius_m + 500.0
 
-    ctx_postcodes = _load_context_postcodes(cfg, min_e, max_e, min_n, max_n)
-    console.print(f"[cyan]Loaded {ctx_postcodes.height:,} context postcodes for {int(radius_m)}m surrounding ring[/cyan]")
+    # Restrict context postcodes to England & Wales (HM Land Registry PPD scope)
+    ctx_postcodes = _load_context_postcodes(cfg, min_e, max_e, min_n, max_n).filter(
+        pl.col("country_code").is_in(["E92000001", "W92000004"])
+    )
+    console.print(f"[cyan]Loaded {ctx_postcodes.height:,} E&W context postcodes for {int(radius_m)}m surrounding ring[/cyan]")
 
     csv_list_sql = ", ".join(f"'{p.as_posix()}'" for p in csv_paths)
     min_txns = cfg.ppd_min_txns
@@ -283,41 +306,42 @@ def build_ppd_silver(cfg: PipelineConfig, csv_paths: list[Path]) -> Path:
             )
             SELECT
                 s.postcode,
-                COALESCE(p.txns, 0)::INTEGER AS ppd_txns_5y,
+                CASE WHEN s.country_code IN ('E92000001', 'W92000004') THEN COALESCE(p.txns, 0)::INTEGER ELSE NULL END AS ppd_txns_5y,
                 CASE
+                    WHEN s.country_code NOT IN ('E92000001', 'W92000004') THEN NULL
                     WHEN COALESCE(p.txns, 0) >= {min_txns} THEN 'postcode'
                     WHEN COALESCE(sec.txns, 0) >= {min_txns} THEN 'sector'
                     WHEN COALESCE(d.txns, 0) > 0 THEN 'district'
                     ELSE 'none'
                 END AS ppd_fallback_level,
-                ROUND(CASE
+                CASE WHEN s.country_code IN ('E92000001', 'W92000004') THEN ROUND(CASE
                     WHEN COALESCE(p.txns, 0) >= {min_txns} THEN p.med_price
                     WHEN COALESCE(sec.txns, 0) >= {min_txns} THEN sec.med_price
                     ELSE d.med_price
-                END, 0) AS ppd_median_price,
-                ROUND(CASE
+                END, 0) ELSE NULL END AS ppd_median_price,
+                CASE WHEN s.country_code IN ('E92000001', 'W92000004') THEN ROUND(CASE
                     WHEN COALESCE(p.txns, 0) >= {min_txns} THEN p.mean_price
                     WHEN COALESCE(sec.txns, 0) >= {min_txns} THEN sec.mean_price
                     ELSE d.mean_price
-                END, 0) AS ppd_mean_price,
-                ROUND(CASE
+                END, 0) ELSE NULL END AS ppd_mean_price,
+                CASE WHEN s.country_code IN ('E92000001', 'W92000004') THEN ROUND(CASE
                     WHEN COALESCE(p.txns, 0) >= {min_txns} THEN p.iqr_price
                     WHEN COALESCE(sec.txns, 0) >= {min_txns} THEN sec.iqr_price
                     ELSE d.iqr_price
-                END, 0) AS ppd_price_iqr,
-                ROUND(CASE
+                END, 0) ELSE NULL END AS ppd_price_iqr,
+                CASE WHEN s.country_code IN ('E92000001', 'W92000004') THEN ROUND(CASE
                     WHEN sec.prior_med > 0 AND sec.recent_med > 0
                         THEN 100.0 * (sec.recent_med - sec.prior_med) / sec.prior_med
                     WHEN d.prior_med > 0 AND d.recent_med > 0
                         THEN 100.0 * (d.recent_med - d.prior_med) / d.prior_med
                     ELSE NULL
-                END, 1) AS ppd_price_growth_pct,
-                ROUND(CASE WHEN COALESCE(p.txns, 0) >= {min_txns} THEN p.pct_detached WHEN COALESCE(sec.txns, 0) >= {min_txns} THEN sec.pct_detached ELSE d.pct_detached END, 3) AS ppd_pct_detached,
-                ROUND(CASE WHEN COALESCE(p.txns, 0) >= {min_txns} THEN p.pct_semi WHEN COALESCE(sec.txns, 0) >= {min_txns} THEN sec.pct_semi ELSE d.pct_semi END, 3) AS ppd_pct_semi,
-                ROUND(CASE WHEN COALESCE(p.txns, 0) >= {min_txns} THEN p.pct_terraced WHEN COALESCE(sec.txns, 0) >= {min_txns} THEN sec.pct_terraced ELSE d.pct_terraced END, 3) AS ppd_pct_terraced,
-                ROUND(CASE WHEN COALESCE(p.txns, 0) >= {min_txns} THEN p.pct_flat WHEN COALESCE(sec.txns, 0) >= {min_txns} THEN sec.pct_flat ELSE d.pct_flat END, 3) AS ppd_pct_flat,
-                ROUND(CASE WHEN COALESCE(p.txns, 0) >= {min_txns} THEN p.pct_new_build WHEN COALESCE(sec.txns, 0) >= {min_txns} THEN sec.pct_new_build ELSE d.pct_new_build END, 3) AS ppd_pct_new_build,
-                ROUND(CASE WHEN COALESCE(p.txns, 0) >= {min_txns} THEN p.pct_freehold WHEN COALESCE(sec.txns, 0) >= {min_txns} THEN sec.pct_freehold ELSE d.pct_freehold END, 3) AS ppd_pct_freehold
+                END, 1) ELSE NULL END AS ppd_price_growth_pct,
+                CASE WHEN s.country_code IN ('E92000001', 'W92000004') THEN ROUND(CASE WHEN COALESCE(p.txns, 0) >= {min_txns} THEN p.pct_detached WHEN COALESCE(sec.txns, 0) >= {min_txns} THEN sec.pct_detached ELSE d.pct_detached END, 3) ELSE NULL END AS ppd_pct_detached,
+                CASE WHEN s.country_code IN ('E92000001', 'W92000004') THEN ROUND(CASE WHEN COALESCE(p.txns, 0) >= {min_txns} THEN p.pct_semi WHEN COALESCE(sec.txns, 0) >= {min_txns} THEN sec.pct_semi ELSE d.pct_semi END, 3) ELSE NULL END AS ppd_pct_semi,
+                CASE WHEN s.country_code IN ('E92000001', 'W92000004') THEN ROUND(CASE WHEN COALESCE(p.txns, 0) >= {min_txns} THEN p.pct_terraced WHEN COALESCE(sec.txns, 0) >= {min_txns} THEN sec.pct_terraced ELSE d.pct_terraced END, 3) ELSE NULL END AS ppd_pct_terraced,
+                CASE WHEN s.country_code IN ('E92000001', 'W92000004') THEN ROUND(CASE WHEN COALESCE(p.txns, 0) >= {min_txns} THEN p.pct_flat WHEN COALESCE(sec.txns, 0) >= {min_txns} THEN sec.pct_flat ELSE d.pct_flat END, 3) ELSE NULL END AS ppd_pct_flat,
+                CASE WHEN s.country_code IN ('E92000001', 'W92000004') THEN ROUND(CASE WHEN COALESCE(p.txns, 0) >= {min_txns} THEN p.pct_new_build WHEN COALESCE(sec.txns, 0) >= {min_txns} THEN sec.pct_new_build ELSE d.pct_new_build END, 3) ELSE NULL END AS ppd_pct_new_build,
+                CASE WHEN s.country_code IN ('E92000001', 'W92000004') THEN ROUND(CASE WHEN COALESCE(p.txns, 0) >= {min_txns} THEN p.pct_freehold WHEN COALESCE(sec.txns, 0) >= {min_txns} THEN sec.pct_freehold ELSE d.pct_freehold END, 3) ELSE NULL END AS ppd_pct_freehold
             FROM spine_df s
             LEFT JOIN by_pc p ON s.postcode = p.postcode
             LEFT JOIN by_sec sec ON s.postcode_sector = sec.postcode_sector
@@ -333,6 +357,7 @@ def build_ppd_silver(cfg: PipelineConfig, csv_paths: list[Path]) -> Path:
                 """
             SELECT
                 c.postcode,
+                c.country_code,
                 c.easting,
                 c.northing,
                 c.imd_rank,
@@ -340,7 +365,7 @@ def build_ppd_silver(cfg: PipelineConfig, csv_paths: list[Path]) -> Path:
                 COUNT(p.price) AS pc_txns
             FROM ctx_df c
             LEFT JOIN ppd_scoped p ON c.postcode = p.postcode
-            GROUP BY c.postcode, c.easting, c.northing, c.imd_rank
+            GROUP BY c.postcode, c.country_code, c.easting, c.northing, c.imd_rank
             """
             ).to_arrow_table()
         )
@@ -349,6 +374,8 @@ def build_ppd_silver(cfg: PipelineConfig, csv_paths: list[Path]) -> Path:
 
     # --- Spatial 3 km Surrounding Fleet Value & Wealth/Deprivation Contrast (cKDTree, 1.8M-scalable) ---
     n_pc = spine.height
+    spine_ctry = spine["country_code"].to_numpy()
+    is_ew = (spine["country_code"].is_in(["E92000001", "W92000004"])).fill_null(False).to_numpy()
     spine_imd_arr = spine["imd_rank"].to_numpy().astype(np.float64)
     spine_med_price = hier_df["ppd_median_price"].to_numpy().astype(np.float64)
 
@@ -358,9 +385,8 @@ def build_ppd_silver(cfg: PipelineConfig, csv_paths: list[Path]) -> Path:
     imd_min_3km = np.full(n_pc, np.nan, dtype=np.float64)
     imd_contrast = np.full(n_pc, np.nan, dtype=np.float64)
 
-    # For large national runs (>20k context postcodes), aggregate context to a 250m BNG grid
-    # so 3 km ring queries stay <15s across all 1.8M UK postcodes with negligible precision loss.
-    if ctx_prices.height > 20_000:
+    use_grid = ctx_prices.height > 20_000
+    if use_grid:
         console.print("[cyan]Using 250m BNG spatial grid for 3 km surrounding ring (full-UK mode)...[/cyan]")
         grid_ctx = (
             ctx_prices.with_columns(
@@ -370,17 +396,15 @@ def build_ppd_silver(cfg: PipelineConfig, csv_paths: list[Path]) -> Path:
             .group_by(["ge", "gn"])
             .agg(
                 pl.col("pc_med_price").median().alias("cell_med_price"),
-                pl.col("imd_rank").min().alias("cell_min_imd"),
             )
         )
         ref_xy = np.column_stack((grid_ctx["ge"].to_numpy(), grid_ctx["gn"].to_numpy()))
         ref_price = grid_ctx["cell_med_price"].to_numpy().astype(np.float64)
-        ref_imd = grid_ctx["cell_min_imd"].to_numpy().astype(np.float64)
         tree = cKDTree(ref_xy)
 
-        # Query only unique target 250m cells (~250k instead of 1.8M)
+        ew_spine = spine.filter(pl.col("country_code").is_in(["E92000001", "W92000004"]))
         target_cells = (
-            spine.select(
+            ew_spine.select(
                 (pl.col("easting") // 250 * 250 + 125).alias("ge"),
                 (pl.col("northing") // 250 * 250 + 125).alias("gn"),
             )
@@ -390,7 +414,6 @@ def build_ppd_silver(cfg: PipelineConfig, csv_paths: list[Path]) -> Path:
         n_cells = len(t_xy)
         c_med = np.full(n_cells, np.nan, dtype=np.float64)
         c_p25 = np.full(n_cells, np.nan, dtype=np.float64)
-        c_imd = np.full(n_cells, np.nan, dtype=np.float64)
 
         for start in range(0, n_cells, 25_000):
             end = min(start + 25_000, n_cells)
@@ -405,20 +428,8 @@ def build_ppd_silver(cfg: PipelineConfig, csv_paths: list[Path]) -> Path:
                 if len(vp):
                     c_med[ci] = round(float(np.median(vp)), 0)
                     c_p25[ci] = round(float(np.percentile(vp, 25)), 0)
-                ims = ref_imd[arr]
-                vi = ims[~np.isnan(ims)]
-                if len(vi):
-                    c_imd[ci] = float(np.min(vi))
 
-        cell_res = pl.DataFrame(
-            {
-                "ge": target_cells["ge"],
-                "gn": target_cells["gn"],
-                "s_med": c_med,
-                "s_p25": c_p25,
-                "s_imd": c_imd,
-            }
-        )
+        cell_res = pl.DataFrame({"ge": target_cells["ge"], "gn": target_cells["gn"], "s_med": c_med, "s_p25": c_p25})
         joined = (
             spine.select(
                 (pl.col("easting") // 250 * 250 + 125).alias("ge"),
@@ -426,35 +437,88 @@ def build_ppd_silver(cfg: PipelineConfig, csv_paths: list[Path]) -> Path:
             )
             .join(cell_res, on=["ge", "gn"], how="left")
         )
-        surr_med = joined["s_med"].to_numpy()
-        surr_p25 = joined["s_p25"].to_numpy()
-        imd_min_3km = joined["s_imd"].to_numpy()
-    else:
-        ctx_xy = np.column_stack((ctx_prices["easting"].to_numpy(), ctx_prices["northing"].to_numpy()))
-        tree = cKDTree(ctx_xy)
-        ctx_med_arr = ctx_prices["pc_med_price"].to_numpy().astype(np.float64)
-        ctx_imd_arr = ctx_prices["imd_rank"].to_numpy().astype(np.float64)
-        pc_xy = np.column_stack((eastings, northings))
+        surr_med = np.where(is_ew, joined["s_med"].to_numpy(), np.nan)
+        surr_p25 = np.where(is_ew, joined["s_p25"].to_numpy(), np.nan)
 
-        nbrs = tree.query_ball_point(pc_xy, r=radius_m, workers=-1)
-        for p_i, idxs in enumerate(nbrs):
-            if not idxs:
+        # Within-country IMD 3 km minimum (so Wales 1..1,917 never mixes with England 1..33,755)
+        for ctry_code in ("E92000001", "W92000004"):
+            c_ctx = ctx_prices.filter((pl.col("country_code") == ctry_code) & pl.col("imd_rank").is_not_null())
+            c_idx = np.flatnonzero(spine_ctry == ctry_code)
+            if c_ctx.height == 0 or len(c_idx) == 0:
                 continue
-            arr = np.asarray(idxs, dtype=np.int32)
-            prices = ctx_med_arr[arr]
-            valid_p = prices[~np.isnan(prices)]
-            if len(valid_p) > 0:
-                surr_med[p_i] = round(float(np.median(valid_p)), 0)
-                surr_p25[p_i] = round(float(np.percentile(valid_p, 25)), 0)
-            imds = ctx_imd_arr[arr]
-            valid_imd = imds[~np.isnan(imds)]
-            if len(valid_imd) > 0:
-                imd_min_3km[p_i] = float(np.min(valid_imd))
+            g_imd = (
+                c_ctx.with_columns(
+                    (pl.col("easting") // 250 * 250 + 125).alias("ge"),
+                    (pl.col("northing") // 250 * 250 + 125).alias("gn"),
+                )
+                .group_by(["ge", "gn"])
+                .agg(pl.col("imd_rank").min().alias("cell_min_imd"))
+            )
+            i_xy = np.column_stack((g_imd["ge"].to_numpy(), g_imd["gn"].to_numpy()))
+            i_vals = g_imd["cell_min_imd"].to_numpy().astype(np.float64)
+            i_tree = cKDTree(i_xy)
 
-    valid_ratio = (~np.isnan(spine_med_price)) & (~np.isnan(surr_med)) & (surr_med > 0)
+            sub_cells = (
+                spine[c_idx.tolist()].select(
+                    (pl.col("easting") // 250 * 250 + 125).alias("ge"),
+                    (pl.col("northing") // 250 * 250 + 125).alias("gn"),
+                )
+                .unique()
+            )
+            st_xy = np.column_stack((sub_cells["ge"].to_numpy(), sub_cells["gn"].to_numpy()))
+            sc_min = np.full(len(st_xy), np.nan, dtype=np.float64)
+            for start in range(0, len(st_xy), 25_000):
+                end = min(start + 25_000, len(st_xy))
+                nbrs = i_tree.query_ball_point(st_xy[start:end], r=radius_m, workers=-1)
+                for off, idxs in enumerate(nbrs):
+                    if idxs:
+                        sc_min[start + off] = float(np.min(i_vals[np.asarray(idxs, dtype=np.int32)]))
+            imd_cell_df = pl.DataFrame({"ge": sub_cells["ge"], "gn": sub_cells["gn"], "s_imd": sc_min})
+            j_imd = (
+                spine[c_idx.tolist()].select(
+                    (pl.col("easting") // 250 * 250 + 125).alias("ge"),
+                    (pl.col("northing") // 250 * 250 + 125).alias("gn"),
+                )
+                .join(imd_cell_df, on=["ge", "gn"], how="left")
+            )
+            imd_min_3km[c_idx] = j_imd["s_imd"].to_numpy()
+    else:
+        ew_idx = np.flatnonzero(is_ew)
+        if ctx_prices.height > 0 and len(ew_idx) > 0:
+            ctx_xy = np.column_stack((ctx_prices["easting"].to_numpy(), ctx_prices["northing"].to_numpy()))
+            tree = cKDTree(ctx_xy)
+            ctx_med_arr = ctx_prices["pc_med_price"].to_numpy().astype(np.float64)
+            pc_xy = np.column_stack((eastings[ew_idx], northings[ew_idx]))
+            nbrs = tree.query_ball_point(pc_xy, r=radius_m, workers=-1)
+            for pos, idxs in enumerate(nbrs):
+                if not idxs:
+                    continue
+                gi = ew_idx[pos]
+                prices = ctx_med_arr[np.asarray(idxs, dtype=np.int32)]
+                valid_p = prices[~np.isnan(prices)]
+                if len(valid_p) > 0:
+                    surr_med[gi] = round(float(np.median(valid_p)), 0)
+                    surr_p25[gi] = round(float(np.percentile(valid_p, 25)), 0)
+
+        # Within-country IMD 3 km minimum
+        for ctry_code in ("E92000001", "W92000004"):
+            c_ctx = ctx_prices.filter((pl.col("country_code") == ctry_code) & pl.col("imd_rank").is_not_null())
+            c_idx = np.flatnonzero(spine_ctry == ctry_code)
+            if c_ctx.height == 0 or len(c_idx) == 0:
+                continue
+            i_xy = np.column_stack((c_ctx["easting"].to_numpy(), c_ctx["northing"].to_numpy()))
+            i_vals = c_ctx["imd_rank"].to_numpy().astype(np.float64)
+            i_tree = cKDTree(i_xy)
+            sub_xy = np.column_stack((eastings[c_idx], northings[c_idx]))
+            nbrs = i_tree.query_ball_point(sub_xy, r=radius_m, workers=-1)
+            for pos, idxs in enumerate(nbrs):
+                if idxs:
+                    imd_min_3km[c_idx[pos]] = float(np.min(i_vals[np.asarray(idxs, dtype=np.int32)]))
+
+    valid_ratio = is_ew & (~np.isnan(spine_med_price)) & (~np.isnan(surr_med)) & (surr_med > 0)
     price_ratio[valid_ratio] = np.round(spine_med_price[valid_ratio] / surr_med[valid_ratio], 3)
 
-    valid_imd_c = (~np.isnan(spine_imd_arr)) & (~np.isnan(imd_min_3km))
+    valid_imd_c = is_ew & (~np.isnan(spine_imd_arr)) & (spine_imd_arr > 0) & (~np.isnan(imd_min_3km))
     imd_contrast[valid_imd_c] = spine_imd_arr[valid_imd_c] - imd_min_3km[valid_imd_c]
 
     spatial_df = pl.DataFrame(

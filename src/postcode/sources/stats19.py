@@ -89,14 +89,24 @@ def build_stats19_silver(cfg: PipelineConfig, paths: dict[str, Path]) -> Path:
     if not onspd_path.exists():
         raise FileNotFoundError(f"ONSPD spine not found at {onspd_path}. Run `postcode update onspd` first.")
 
-    spine = pl.read_parquet(onspd_path, columns=["postcode", "easting", "northing"])
+    schema_cols = pl.read_parquet_schema(onspd_path).names()
+    has_country = "country_code" in schema_cols
+    load_cols = ["postcode", "easting", "northing"] + (["country_code"] if has_country else [])
+    spine = pl.read_parquet(onspd_path, columns=load_cols)
     eastings = spine["easting"].to_numpy().astype(np.float64)
     northings = spine["northing"].to_numpy().astype(np.float64)
     n_pc = spine.height
+    if has_country:
+        is_gb = (spine["country_code"] != "N92000002").fill_null(True).to_numpy()
+    else:
+        is_gb = np.ones(n_pc, dtype=bool)
+    gb_idx = np.flatnonzero(is_gb)
 
     pad = 2500.0
-    min_e, max_e = float(eastings.min()) - pad, float(eastings.max()) + pad
-    min_n, max_n = float(northings.min()) - pad, float(northings.max()) + pad
+    gb_e = eastings[gb_idx] if len(gb_idx) else eastings
+    gb_n = northings[gb_idx] if len(gb_idx) else northings
+    min_e, max_e = float(gb_e.min()) - pad, float(gb_e.max()) + pad
+    min_n, max_n = float(gb_n.min()) - pad, float(gb_n.max()) + pad
 
     col_csv = paths["collision"].as_posix()
     cas_csv = paths["casualty"].as_posix()
@@ -138,23 +148,29 @@ def build_stats19_silver(cfg: PipelineConfig, paths: dict[str, Path]) -> Path:
 
     console.print(f"[cyan]Loaded {acc_df.height:,} STATS19 collisions in bbox (+2.5 km)[/cyan]")
 
-    col_500 = np.zeros(n_pc, dtype=np.int32)
-    col_1000 = np.zeros(n_pc, dtype=np.int32)
-    col_2000 = np.zeros(n_pc, dtype=np.int32)
-    ksi_500 = np.zeros(n_pc, dtype=np.int32)
-    ksi_1000 = np.zeros(n_pc, dtype=np.int32)
-    ksi_2000 = np.zeros(n_pc, dtype=np.int32)
-    multi_1000 = np.zeros(n_pc, dtype=np.int32)
-    jct_1000 = np.zeros(n_pc, dtype=np.int32)
-    dark_1000 = np.zeros(n_pc, dtype=np.int32)
-    wet_1000 = np.zeros(n_pc, dtype=np.int32)
-    ped_500 = np.zeros(n_pc, dtype=np.int32)
-    ped_1000 = np.zeros(n_pc, dtype=np.int32)
-    cyc_1000 = np.zeros(n_pc, dtype=np.int32)
-    vru_1000 = np.zeros(n_pc, dtype=np.int32)
+    col_500 = np.full(n_pc, -1, dtype=np.int32)
+    col_1000 = np.full(n_pc, -1, dtype=np.int32)
+    col_2000 = np.full(n_pc, -1, dtype=np.int32)
+    ksi_500 = np.full(n_pc, -1, dtype=np.int32)
+    ksi_1000 = np.full(n_pc, -1, dtype=np.int32)
+    ksi_2000 = np.full(n_pc, -1, dtype=np.int32)
+    multi_1000 = np.full(n_pc, -1, dtype=np.int32)
+    jct_1000 = np.full(n_pc, -1, dtype=np.int32)
+    dark_1000 = np.full(n_pc, -1, dtype=np.int32)
+    wet_1000 = np.full(n_pc, -1, dtype=np.int32)
+    ped_500 = np.full(n_pc, -1, dtype=np.int32)
+    ped_1000 = np.full(n_pc, -1, dtype=np.int32)
+    cyc_1000 = np.full(n_pc, -1, dtype=np.int32)
+    vru_1000 = np.full(n_pc, -1, dtype=np.int32)
     dist_nearest = np.full(n_pc, np.nan, dtype=np.float64)
 
-    if acc_df.height > 0:
+    if acc_df.height > 0 and len(gb_idx) > 0:
+        for arr in (
+            col_500, col_1000, col_2000, ksi_500, ksi_1000, ksi_2000,
+            multi_1000, jct_1000, dark_1000, wet_1000, ped_500, ped_1000, cyc_1000, vru_1000,
+        ):
+            arr[gb_idx] = 0
+
         acc_xy = np.column_stack((acc_df["easting"].to_numpy(), acc_df["northing"].to_numpy()))
         tree = cKDTree(acc_xy)
 
@@ -167,21 +183,23 @@ def build_stats19_silver(cfg: PipelineConfig, paths: dict[str, Path]) -> Path:
         w_cyc = acc_df["cyc_cas"].to_numpy()
         w_vru = acc_df["vru_cas"].to_numpy()
 
-        pc_xy = np.column_stack((eastings, northings))
-        dist_nearest, _ = tree.query(pc_xy, k=1, workers=-1)
+        pc_xy = np.column_stack((eastings[gb_idx], northings[gb_idx]))
+        d_gb, _ = tree.query(pc_xy, k=1, workers=-1)
+        dist_nearest[gb_idx] = d_gb
 
         # Process in chunks to keep memory flat across 1.8M postcodes
         chunk_size = 50_000
-        for start in range(0, n_pc, chunk_size):
-            end = min(start + chunk_size, n_pc)
+        for start in range(0, len(gb_idx), chunk_size):
+            end = min(start + chunk_size, len(gb_idx))
             sub_xy = pc_xy[start:end]
+            sub_gi = gb_idx[start:end]
 
             # Single 2000m ball query per chunk, then filter by exact squared distance for 500m / 1000m / 2000m
             nbrs_2000 = tree.query_ball_point(sub_xy, r=2000.0, workers=-1)
             for offset, idxs in enumerate(nbrs_2000):
                 if not idxs:
                     continue
-                gi = start + offset
+                gi = int(sub_gi[offset])
                 idx_arr = np.asarray(idxs, dtype=np.int32)
                 col_2000[gi] = len(idx_arr)
                 ksi_2000[gi] = int(w_ksi[idx_arr].sum())
@@ -212,24 +230,27 @@ def build_stats19_silver(cfg: PipelineConfig, paths: dict[str, Path]) -> Path:
 
     ksi_rate_1000 = np.where(col_1000 > 0, ksi_1000 / np.maximum(col_1000, 1), np.nan)
 
+    def _ni32(arr: np.ndarray) -> pl.Series:
+        return pl.Series(arr).replace(-1, None).cast(pl.Int32)
+
     df = pl.DataFrame(
         {
             "postcode": spine["postcode"],
-            "s19_collisions_500m": col_500,
-            "s19_collisions_1000m": col_1000,
-            "s19_collisions_2000m": col_2000,
-            "s19_ksi_500m": ksi_500,
-            "s19_ksi_1000m": ksi_1000,
-            "s19_ksi_2000m": ksi_2000,
+            "s19_collisions_500m": _ni32(col_500),
+            "s19_collisions_1000m": _ni32(col_1000),
+            "s19_collisions_2000m": _ni32(col_2000),
+            "s19_ksi_500m": _ni32(ksi_500),
+            "s19_ksi_1000m": _ni32(ksi_1000),
+            "s19_ksi_2000m": _ni32(ksi_2000),
             "s19_ksi_rate_1000m": np.round(ksi_rate_1000, 3),
-            "s19_multi_vehicle_1000m": multi_1000,
-            "s19_junction_collisions_1000m": jct_1000,
-            "s19_dark_collisions_1000m": dark_1000,
-            "s19_wet_icy_collisions_1000m": wet_1000,
-            "s19_pedestrian_casualties_500m": ped_500,
-            "s19_pedestrian_casualties_1000m": ped_1000,
-            "s19_cyclist_casualties_1000m": cyc_1000,
-            "s19_vru_casualties_1000m": vru_1000,
+            "s19_multi_vehicle_1000m": _ni32(multi_1000),
+            "s19_junction_collisions_1000m": _ni32(jct_1000),
+            "s19_dark_collisions_1000m": _ni32(dark_1000),
+            "s19_wet_icy_collisions_1000m": _ni32(wet_1000),
+            "s19_pedestrian_casualties_500m": _ni32(ped_500),
+            "s19_pedestrian_casualties_1000m": _ni32(ped_1000),
+            "s19_cyclist_casualties_1000m": _ni32(cyc_1000),
+            "s19_vru_casualties_1000m": _ni32(vru_1000),
             "s19_dist_nearest_collision_m": np.round(dist_nearest, 1),
         }
     ).with_columns(pl.selectors.float().fill_nan(None))

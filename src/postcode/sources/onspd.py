@@ -11,6 +11,9 @@ from pathlib import Path
 
 import duckdb
 import httpx
+import numpy as np
+import polars as pl
+from pyproj import Transformer
 from rich.console import Console
 from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, TransferSpeedColumn
 
@@ -247,45 +250,78 @@ def build_onspd_silver(cfg: PipelineConfig, zip_path: Path) -> Path:
                 {opt_str(col_lsoa)} AS lsoa21_code,
                 {opt_str(col_msoa)} AS msoa21_code,
                 {opt_str(col_ru)} AS urban_rural_code,
-                {opt_str(col_oac)} AS oac21_code,
-                {opt_int(col_imd)} AS imd_rank,
-                {opt_str(col_pfa)} AS police_force_code
-            FROM read_csv_auto('{extracted_csv.as_posix()}', all_varchar=true, header=true)
-            {where_sql}
-        )
-        SELECT
-            postcode,
-            REGEXP_EXTRACT(postcode, '^([A-Z]+)', 1) AS postcode_area,
-            SPLIT_PART(postcode, ' ', 1) AS postcode_district,
-            SPLIT_PART(postcode, ' ', 1) || ' ' || LEFT(SPLIT_PART(postcode, ' ', 2), 1) AS postcode_sector,
-            (user_type = 1) AS is_large_user,
-            introduced_ym,
-            easting,
-            northing,
-            grid_quality,
-            lat,
-            lon,
-            country_code,
-            region_code,
-            local_authority_code,
-            oa21_code,
-            lsoa21_code,
-            msoa21_code,
-            urban_rural_code,
-            oac21_code,
-            imd_rank,
-            police_force_code
-        FROM base
-        ORDER BY postcode
+            {opt_str(col_oac)} AS oac21_code,
+            CASE WHEN {opt_int(col_imd)} > 0 THEN {opt_int(col_imd)} ELSE NULL END AS imd_rank,
+            {opt_str(col_pfa)} AS police_force_code
+        FROM read_csv_auto('{extracted_csv.as_posix()}', all_varchar=true, header=true)
+        {where_sql}
+    )
+    SELECT
+        postcode,
+        REGEXP_EXTRACT(postcode, '^([A-Z]+)', 1) AS postcode_area,
+        SPLIT_PART(postcode, ' ', 1) AS postcode_district,
+        SPLIT_PART(postcode, ' ', 1) || ' ' || LEFT(SPLIT_PART(postcode, ' ', 2), 1) AS postcode_sector,
+        (user_type = 1) AS is_large_user,
+        introduced_ym,
+        easting,
+        northing,
+        grid_quality,
+        lat,
+        lon,
+        country_code,
+        region_code,
+        local_authority_code,
+        oa21_code,
+        lsoa21_code,
+        msoa21_code,
+        urban_rural_code,
+        oac21_code,
+        imd_rank,
+        CASE
+            WHEN imd_rank IS NOT NULL THEN ROUND(
+                (imd_rank - 1.0) / NULLIF(MAX(imd_rank) OVER (PARTITION BY country_code) - 1.0, 0.0),
+                4
+            )
+            ELSE NULL
+        END AS imd_pct_rank,
+        police_force_code
+    FROM base
+    ORDER BY postcode
     ) TO '{silver_path.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD);
     """
 
     con = duckdb.connect()
     try:
-        con.execute(query)
-        row_count = con.execute(f"SELECT COUNT(*) FROM read_parquet('{silver_path.as_posix()}')").fetchone()[0]
+        df = pl.from_arrow(con.sql(query.split("COPY (")[1].rsplit(") TO ", 1)[0]).to_arrow_table())
     finally:
         con.close()
+
+    # ONSPD stores Irish Grid (EPSG:29903) coordinates in easting/northing for Northern Ireland,
+    # which numerically collide with British National Grid over Wirral/Cheshire.
+    # Reproject NI (lon, lat) from WGS84 into EPSG:27700 so spatial math is UK-consistent.
+    ni_mask = (
+        (pl.col("country_code") == "N92000002")
+        & pl.col("lon").is_not_null()
+        & pl.col("lat").is_not_null()
+    )
+    ni_indices = np.flatnonzero(df.select(ni_mask.fill_null(False)).to_series().to_numpy())
+    if len(ni_indices) > 0:
+        tx = Transformer.from_crs("EPSG:4326", "EPSG:27700", always_xy=True)
+        e_arr = df["easting"].to_numpy().astype(np.float64).copy()
+        n_arr = df["northing"].to_numpy().astype(np.float64).copy()
+        ni_lon = df["lon"].to_numpy().astype(np.float64)[ni_indices]
+        ni_lat = df["lat"].to_numpy().astype(np.float64)[ni_indices]
+        ni_e, ni_n = tx.transform(ni_lon, ni_lat)
+        e_arr[ni_indices] = np.round(ni_e, 1)
+        n_arr[ni_indices] = np.round(ni_n, 1)
+        df = df.with_columns(
+            pl.Series("easting", e_arr),
+            pl.Series("northing", n_arr),
+        )
+        console.print(f"[cyan]Reprojected {len(ni_indices):,} Northern Ireland postcodes from WGS84 to EPSG:27700[/cyan]")
+
+    df.write_parquet(silver_path, compression="zstd")
+    row_count = df.height
 
     console.print(
         f"[green]Built Silver ONSPD spine:[/green] {silver_path} ([bold]{row_count:,}[/bold] postcodes)"

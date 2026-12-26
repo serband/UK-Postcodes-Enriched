@@ -271,12 +271,26 @@ def _kdtree_ring_counts(
 
 
 def build_police_silver(cfg: PipelineConfig, bronze_path: Path, months: list[str]) -> Path:
-    """Compute 12m counts & YoY trends for vehicle crime and burglary across 250m / 1km / 3km rings."""
+    """Compute 12m counts & YoY trends for vehicle crime and burglary across 250m / 1km / 3km rings.
+
+    Police Scotland does not publish to data.police.uk, so Scotland (S92000003) rows are masked to NULL
+    while England, Wales, and Northern Ireland (PSNI) receive real incident counts.
+    """
     onspd_path = cfg.silver_dir / "onspd.parquet"
-    spine = pl.read_parquet(onspd_path, columns=["postcode", "easting", "northing"])
-    pc_xy = np.column_stack(
+    schema_cols = pl.read_parquet_schema(onspd_path).names()
+    has_country = "country_code" in schema_cols
+    load_cols = ["postcode", "easting", "northing"] + (["country_code"] if has_country else [])
+    spine = pl.read_parquet(onspd_path, columns=load_cols)
+    n_pc = spine.height
+    pc_xy_all = np.column_stack(
         (spine["easting"].to_numpy().astype(np.float64), spine["northing"].to_numpy().astype(np.float64))
     )
+    if has_country:
+        is_covered = (spine["country_code"] != "S92000003").fill_null(True).to_numpy()
+    else:
+        is_covered = np.ones(n_pc, dtype=bool)
+    cov_idx = np.flatnonzero(is_covered)
+    pc_xy_cov = pc_xy_all[cov_idx]
 
     raw = pl.read_parquet(bronze_path)
     recent_12 = set(months[:12])
@@ -294,26 +308,47 @@ def build_police_silver(cfg: PipelineConfig, bronze_path: Path, months: list[str
     burg_recent_xy = _to_xy(raw.filter((pl.col("category") == "burglary") & pl.col("month").is_in(recent_12)))
     burg_prior_xy = _to_xy(raw.filter((pl.col("category") == "burglary") & pl.col("month").is_in(prior_12)))
 
-    (veh_250, veh_1000, veh_3000), dist_veh = _kdtree_ring_counts(pc_xy, veh_recent_xy, (250.0, 1000.0, 3000.0))
-    (veh_1000_prior,), _ = _kdtree_ring_counts(pc_xy, veh_prior_xy, (1000.0,))
-    (burg_250, burg_1000, burg_3000), _ = _kdtree_ring_counts(pc_xy, burg_recent_xy, (250.0, 1000.0, 3000.0))
-    (burg_1000_prior,), _ = _kdtree_ring_counts(pc_xy, burg_prior_xy, (1000.0,))
+    veh_250 = np.full(n_pc, -1, dtype=np.int32)
+    veh_1000 = np.full(n_pc, -1, dtype=np.int32)
+    veh_3000 = np.full(n_pc, -1, dtype=np.int32)
+    veh_yoy = np.full(n_pc, np.nan, dtype=np.float64)
+    burg_250 = np.full(n_pc, -1, dtype=np.int32)
+    burg_1000 = np.full(n_pc, -1, dtype=np.int32)
+    burg_3000 = np.full(n_pc, -1, dtype=np.int32)
+    burg_yoy = np.full(n_pc, np.nan, dtype=np.float64)
+    dist_veh = np.full(n_pc, np.nan, dtype=np.float64)
 
-    veh_yoy = (veh_1000 + 1.0) / (veh_1000_prior + 1.0)
-    burg_yoy = (burg_1000 + 1.0) / (burg_1000_prior + 1.0)
+    if len(cov_idx) > 0:
+        (c_v250, c_v1000, c_v3000), c_dist_veh = _kdtree_ring_counts(pc_xy_cov, veh_recent_xy, (250.0, 1000.0, 3000.0))
+        (c_v1000_prior,), _ = _kdtree_ring_counts(pc_xy_cov, veh_prior_xy, (1000.0,))
+        (c_b250, c_b1000, c_b3000), _ = _kdtree_ring_counts(pc_xy_cov, burg_recent_xy, (250.0, 1000.0, 3000.0))
+        (c_b1000_prior,), _ = _kdtree_ring_counts(pc_xy_cov, burg_prior_xy, (1000.0,))
+
+        veh_250[cov_idx] = c_v250
+        veh_1000[cov_idx] = c_v1000
+        veh_3000[cov_idx] = c_v3000
+        veh_yoy[cov_idx] = np.round((c_v1000 + 1.0) / (c_v1000_prior + 1.0), 3)
+        burg_250[cov_idx] = c_b250
+        burg_1000[cov_idx] = c_b1000
+        burg_3000[cov_idx] = c_b3000
+        burg_yoy[cov_idx] = np.round((c_b1000 + 1.0) / (c_b1000_prior + 1.0), 3)
+        dist_veh[cov_idx] = np.round(c_dist_veh, 1)
+
+    def _nullable_i32(arr: np.ndarray) -> pl.Series:
+        return pl.Series(arr).replace(-1, None).cast(pl.Int32)
 
     df = pl.DataFrame(
         {
             "postcode": spine["postcode"],
-            "crime_vehicle_250m_12m": veh_250,
-            "crime_vehicle_1000m_12m": veh_1000,
-            "crime_vehicle_3000m_12m": veh_3000,
-            "crime_vehicle_yoy_ratio_1000m": np.round(veh_yoy, 3),
-            "crime_burglary_250m_12m": burg_250,
-            "crime_burglary_1000m_12m": burg_1000,
-            "crime_burglary_3000m_12m": burg_3000,
-            "crime_burglary_yoy_ratio_1000m": np.round(burg_yoy, 3),
-            "crime_dist_nearest_vehicle_m": np.round(dist_veh, 1),
+            "crime_vehicle_250m_12m": _nullable_i32(veh_250),
+            "crime_vehicle_1000m_12m": _nullable_i32(veh_1000),
+            "crime_vehicle_3000m_12m": _nullable_i32(veh_3000),
+            "crime_vehicle_yoy_ratio_1000m": veh_yoy,
+            "crime_burglary_250m_12m": _nullable_i32(burg_250),
+            "crime_burglary_1000m_12m": _nullable_i32(burg_1000),
+            "crime_burglary_3000m_12m": _nullable_i32(burg_3000),
+            "crime_burglary_yoy_ratio_1000m": burg_yoy,
+            "crime_dist_nearest_vehicle_m": dist_veh,
         }
     ).with_columns(pl.selectors.float().fill_nan(None))
 
@@ -321,7 +356,7 @@ def build_police_silver(cfg: PipelineConfig, bronze_path: Path, months: list[str
     df.write_parquet(silver_path, compression="zstd")
     console.print(
         f"[green]Built Silver Police Crime features:[/green] {silver_path} "
-        f"([bold]{df.height:,}[/bold] postcodes × [bold]{df.width - 1}[/bold] features)"
+        f"([bold]{df.height:,}[/bold] postcodes × [bold]{df.width - 1}[/bold] features; covered={len(cov_idx):,})"
     )
     return silver_path
 

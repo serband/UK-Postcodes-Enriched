@@ -132,10 +132,14 @@ def build_terrain_silver(cfg: PipelineConfig, zip_path: Path) -> Path:
     if not onspd_path.exists():
         raise FileNotFoundError(f"ONSPD spine not found at {onspd_path}. Run `postcode update onspd` first.")
 
-    spine = pl.read_parquet(onspd_path, columns=["postcode", "easting", "northing"])
+    schema_cols = pl.read_parquet_schema(onspd_path).names()
+    has_country = "country_code" in schema_cols
+    load_cols = ["postcode", "easting", "northing"] + (["country_code"] if has_country else [])
+    spine = pl.read_parquet(onspd_path, columns=load_cols)
     eastings = spine["easting"].to_numpy().astype(np.float64)
     northings = spine["northing"].to_numpy().astype(np.float64)
     n_pc = spine.height
+    is_gb = (spine["country_code"] != "N92000002").fill_null(True).to_numpy() if has_country else np.ones(n_pc, dtype=bool)
 
     elev_out = np.full(n_pc, np.nan, dtype=np.float64)
     slope_deg_out = np.full(n_pc, np.nan, dtype=np.float64)
@@ -156,11 +160,11 @@ def build_terrain_silver(cfg: PipelineConfig, zip_path: Path) -> Path:
     yy10, xx10 = np.ogrid[-r500 : r500 + 1, -r500 : r500 + 1]
     mask_500 = (xx10 * xx10 + yy10 * yy10) <= r500 * r500
 
-    # Group postcodes by 100 km square (e // 100000, n // 100000)
+    # Group GB postcodes only by 100 km square (OS Terrain 50 excludes Northern Ireland)
     sq_e = np.floor(eastings / 100_000.0).astype(np.int32)
     sq_n = np.floor(northings / 100_000.0).astype(np.int32)
-    sq_keys = sq_e * 100 + sq_n
-    unique_sqs = np.unique(sq_keys)
+    sq_keys = np.where(is_gb, sq_e * 100 + sq_n, -1)
+    unique_sqs = [k for k in np.unique(sq_keys) if k >= 0]
 
     with zipfile.ZipFile(zip_path, "r") as outer_zf:
         member_map: dict[str, str] = {}

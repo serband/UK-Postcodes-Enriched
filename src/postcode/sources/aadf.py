@@ -88,14 +88,24 @@ def build_aadf_silver(cfg: PipelineConfig, zip_path: Path) -> Path:
             raise RuntimeError("No CSV found inside DfT AADF ZIP archive.")
         extracted_csv = Path(zf.extract(csv_members[0], path=extract_dir))
 
-    spine = pl.read_parquet(onspd_path, columns=["postcode", "easting", "northing"])
+    schema_cols = pl.read_parquet_schema(onspd_path).names()
+    has_country = "country_code" in schema_cols
+    load_cols = ["postcode", "easting", "northing"] + (["country_code"] if has_country else [])
+    spine = pl.read_parquet(onspd_path, columns=load_cols)
     eastings = spine["easting"].to_numpy().astype(np.float64)
     northings = spine["northing"].to_numpy().astype(np.float64)
     n_pc = spine.height
+    if has_country:
+        is_gb = (spine["country_code"] != "N92000002").fill_null(True).to_numpy()
+    else:
+        is_gb = np.ones(n_pc, dtype=bool)
+    gb_idx = np.flatnonzero(is_gb)
 
     pad = 5000.0
-    min_e, max_e = float(eastings.min()) - pad, float(eastings.max()) + pad
-    min_n, max_n = float(northings.min()) - pad, float(northings.max()) + pad
+    gb_e = eastings[gb_idx] if len(gb_idx) else eastings
+    gb_n = northings[gb_idx] if len(gb_idx) else northings
+    min_e, max_e = float(gb_e.min()) - pad, float(gb_e.max()) + pad
+    min_n, max_n = float(gb_n.min()) - pad, float(gb_n.max()) + pad
 
     con = duckdb.connect()
     try:
@@ -146,14 +156,17 @@ def build_aadf_silver(cfg: PipelineConfig, zip_path: Path) -> Path:
     nearest_cyc = np.full(n_pc, np.nan, dtype=np.float64)
     nearest_moto = np.full(n_pc, np.nan, dtype=np.float64)
 
-    cp_cnt_1000 = np.zeros(n_pc, dtype=np.int32)
+    cp_cnt_1000 = np.full(n_pc, -1, dtype=np.int32)
     max_mv_1000 = np.full(n_pc, np.nan, dtype=np.float64)
     mean_mv_1000 = np.full(n_pc, np.nan, dtype=np.float64)
-    tot_cyc_1000 = np.zeros(n_pc, dtype=np.float64)
+    tot_cyc_1000 = np.full(n_pc, np.nan, dtype=np.float64)
     max_mv_3000 = np.full(n_pc, np.nan, dtype=np.float64)
     mean_hgv_sh_3000 = np.full(n_pc, np.nan, dtype=np.float64)
 
-    if cp_df.height > 0:
+    if cp_df.height > 0 and len(gb_idx) > 0:
+        cp_cnt_1000[gb_idx] = 0
+        tot_cyc_1000[gb_idx] = 0.0
+
         cp_xy = np.column_stack((cp_df["easting"].to_numpy(), cp_df["northing"].to_numpy()))
         tree = cKDTree(cp_xy)
         mv_arr = cp_df["motor_veh"].to_numpy()
@@ -161,22 +174,24 @@ def build_aadf_silver(cfg: PipelineConfig, zip_path: Path) -> Path:
         cyc_arr = cp_df["cycles"].to_numpy()
         moto_arr = cp_df["motos"].to_numpy()
 
-        pc_xy = np.column_stack((eastings, northings))
-        nearest_dist, n_idx = tree.query(pc_xy, k=1, workers=-1)
-        nearest_mv = mv_arr[n_idx]
-        nearest_hgv_sh = hgv_sh_arr[n_idx]
-        nearest_cyc = cyc_arr[n_idx]
-        nearest_moto = moto_arr[n_idx]
+        pc_xy = np.column_stack((eastings[gb_idx], northings[gb_idx]))
+        d_gb, n_idx = tree.query(pc_xy, k=1, workers=-1)
+        nearest_dist[gb_idx] = d_gb
+        nearest_mv[gb_idx] = mv_arr[n_idx]
+        nearest_hgv_sh[gb_idx] = hgv_sh_arr[n_idx]
+        nearest_cyc[gb_idx] = cyc_arr[n_idx]
+        nearest_moto[gb_idx] = moto_arr[n_idx]
 
         chunk_size = 50_000
-        for start in range(0, n_pc, chunk_size):
-            end = min(start + chunk_size, n_pc)
+        for start in range(0, len(gb_idx), chunk_size):
+            end = min(start + chunk_size, len(gb_idx))
             sub_xy = pc_xy[start:end]
+            sub_gi = gb_idx[start:end]
             nbrs_3000 = tree.query_ball_point(sub_xy, r=3000.0, workers=-1)
             for offset, idxs in enumerate(nbrs_3000):
                 if not idxs:
                     continue
-                gi = start + offset
+                gi = int(sub_gi[offset])
                 idx_arr = np.asarray(idxs, dtype=np.int32)
                 max_mv_3000[gi] = float(mv_arr[idx_arr].max())
                 mean_hgv_sh_3000[gi] = float(hgv_sh_arr[idx_arr].mean())
@@ -202,7 +217,7 @@ def build_aadf_silver(cfg: PipelineConfig, zip_path: Path) -> Path:
             "aadf_nearest_hgv_share": np.round(nearest_hgv_sh, 4),
             "aadf_nearest_pedal_cycles": np.round(nearest_cyc, 0),
             "aadf_nearest_motorcycles": np.round(nearest_moto, 0),
-            "aadf_count_points_1000m": cp_cnt_1000,
+            "aadf_count_points_1000m": pl.Series(cp_cnt_1000).replace(-1, None).cast(pl.Int32),
             "aadf_max_motor_vehicles_1000m": np.round(max_mv_1000_filled, 0),
             "aadf_mean_motor_vehicles_1000m": np.round(mean_mv_1000_filled, 0),
             "aadf_total_pedal_cycles_1000m": np.round(tot_cyc_1000, 0),

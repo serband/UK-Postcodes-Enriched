@@ -265,7 +265,9 @@ def _compute_overture_tile(
             if road_tree is not None:
                 bldg_nr = road_tree.nearest(bldg_centroids)
                 for i in range(n_bldg):
-                    bldg_setback_m[i] = polys_bng[i].distance(road_lines[int(bldg_nr[i])])
+                    d_sb = polys_bng[i].distance(road_lines[int(bldg_nr[i])])
+                    if d_sb <= 200.0:
+                        bldg_setback_m[i] = d_sb
 
             pc_nr = road_tree.nearest(pc_pts) if road_tree is not None else np.full(n_pc, -1, dtype=np.int32)
 
@@ -421,15 +423,20 @@ def _process_single_overture_tile(args: tuple) -> tuple[str, int, int]:
                 schema={"id": pl.String, "class": pl.String, "height": pl.Float64, "wkb": pl.Binary}
             )
 
-        # Load public roads from cached parsed OSM roads Parquet in BNG
+        # Load public roads from cached parsed OSM roads Parquet in BNG (using projected WGS84->BNG bounds)
         parsed_roads = Path(bronze_root_str) / "osm" / "parsed" / "roads.parquet"
         road_lines: list = []
         if parsed_roads.exists():
             pad_m = 400.0
-            min_e = float(sub["easting"].min()) - pad_m
-            max_e = float(sub["easting"].max()) + pad_m
-            min_n = float(sub["northing"].min()) - pad_m
-            max_n = float(sub["northing"].max()) + pad_m
+            tx_r = Transformer.from_crs("EPSG:4326", "EPSG:27700", always_xy=True)
+            re_arr, rn_arr = tx_r.transform(
+                sub["lon"].to_numpy().astype(np.float64),
+                sub["lat"].to_numpy().astype(np.float64),
+            )
+            min_e = float(np.min(re_arr)) - pad_m
+            max_e = float(np.max(re_arr)) + pad_m
+            min_n = float(np.min(rn_arr)) - pad_m
+            max_n = float(np.max(rn_arr)) + pad_m
             wkbs = con.sql(
                 f"SELECT wkb FROM read_parquet('{parsed_roads.as_posix()}') "
                 f"WHERE max_e >= {min_e} AND min_e <= {max_e} AND max_n >= {min_n} AND min_n <= {max_n}"
