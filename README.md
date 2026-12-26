@@ -8,9 +8,9 @@ All datasets are built from **free, commercially-usable UK open data** (OGL / OD
 
 ## Downloading Pre-Built Releases (Fastest)
 
-Pre-built, validated full-UK snapshots (`postcodes_uk_YYYYMMDD.parquet`, `.metadata.json`, and `data_dictionary.html`) are stored privately under **GitHub Releases**:
+Pre-built, validated full-UK snapshots (`postcodes_uk_YYYYMMDD.parquet`, `.metadata.json`, and `data_dictionary.html`) are published under **GitHub Releases**:
 
-* **Browser (Windows / macOS):** Sign in to GitHub and download from [Releases](https://github.com/serband/UK-Postcodes-Enriched/releases).
+* **Browser (Windows / macOS):** Download directly from [Releases](https://github.com/serband/UK-Postcodes-Enriched/releases).
 * **CLI (PowerShell / Terminal, requires `gh auth login`):**
   ```bash
   gh release download --repo serband/UK-Postcodes-Enriched --pattern "*.parquet"
@@ -38,11 +38,11 @@ uv run postcode update all --csv
 
 ---
 
-## Included Data Sources (13 Sources · 249 Columns)
+## Included Data Sources (13 Sources · 250 Columns)
 
 | Source | Refresh Cadence | What It Provides |
 | :--- | :--- | :--- |
-| **ONS Postcode Directory (ONSPD)** | Quarterly (auto-discovered) | Master postcode spine, BNG/WGS84 coordinates, LSOA/OA, 2021 Urban/Rural, OAC21, 2025 IMD |
+| **ONS Postcode Directory (ONSPD)** | Quarterly (auto-discovered) | Master postcode spine, BNG/WGS84 coordinates, LSOA/OA, 2021 Urban/Rural, OAC21, 2025 IMD + normalized `imd_pct_rank` |
 | **OpenStreetMap (Geofabrik)** | Monthly (ETag tracked) | Street class, speed limits + UK defaults, 2-core cul-de-sac detection, rat-run centrality, junctions, roundabouts, sharp bends, land-use mix, escape routes, VRU/NTE POIs |
 | **HM Land Registry Price Paid (PPD)** | Monthly (5-year rolling) | Credibility-adjusted house prices (`postcode -> sector -> district`), property type mix, 3 km surrounding fleet value, 3 km wealth & IMD contrast |
 | **Overture Maps Buildings** | Monthly (STAC auto-discovered) | Near-100% UK building footprints, heights, spacing (detached vs. terraced), detached outbuildings/garages, road setback, street canyon width |
@@ -98,8 +98,8 @@ uv run postcode status
 # Regenerate docs/data_dictionary.html
 uv run postcode docs
 
-# Publish latest Gold Parquet + metadata + HTML dictionary as a private GitHub Release
-uv run postcode publish --tag v2026.12
+# Publish latest Gold Parquet + metadata + HTML dictionary as a GitHub Release
+uv run postcode publish --tag v2026.12-v2
 ```
 
 ---
