@@ -2,8 +2,6 @@
 
 Self-updating, reproducible UK postcode geospatial & property enrichment pipeline designed for motor insurance pricing (**Theft**, **TPPD / Collisions**, **TPBI / VRU**, and **Severity**).
 
-All datasets are built from **free, commercially-usable UK open data** (OGL / ODbL / CDLA-Permissive) and assembled into a single tabular Parquet/CSV file with an auto-generated interactive HTML Data Dictionary.
-
 ---
 
 ## Downloading Pre-Built Releases (Fastest)
